@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
 from pathlib import Path
 
 import torch
 
+from benchmarks._measurement import checkpoint_files, digest, source_files, write_json
+from evals.execution import execution
+from evals.pass_curve import evaluate_curve
 from studies.protocol import (
     PAPER_SEQUENCE_LENGTH,
     PAPER_TEST_TARGETS,
-    evaluate_fixed_passes,
     paper_test_loader,
     validate_final_checkpoint,
     validate_paper_cache,
@@ -49,7 +52,16 @@ def main() -> None:
     parser.add_argument("--mode", choices=("native", "cyclic16", "tp"), required=True)
     parser.add_argument("--first-pass", type=int, default=1)
     parser.add_argument("--last-pass", type=int, help="default: paper ceiling for this arm and mode (32, 96, or 128)")
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--native-result", type=Path, help="TP target reference; default: eval_native.json beside output"
+    )
+    parser.add_argument(
+        "--allow-source-order-cache",
+        action="store_true",
+        help="accept different test rows from the public source-order cache",
+    )
     add_compile_argument(parser)
     args = parser.parse_args()
     with execution_policy(args.compile):
@@ -63,11 +75,16 @@ def _run(args, parser):
         parser.error("native and cyclic16 pass ranges must be inside 1..32")
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
+    if args.early_stop and args.first_pass != 1:
+        parser.error("early stopping requires --first-pass 1; use --no-early-stop for a partial range")
     if args.output.exists():
         raise FileExistsError(f"refusing to overwrite {args.output}")
 
     register_models()
-    validate_paper_cache(args.data_dir)
+    if args.allow_source_order_cache:
+        cache_meta = validate_paper_cache(args.data_dir, allow_source_order=True)
+    else:
+        cache_meta = validate_paper_cache(args.data_dir)
     from evals.loading import load_complete_model
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -81,21 +98,81 @@ def _run(args, parser):
     if args.compile:
         compile_evaluation(model, eager_pass_loop=True)
     loader = paper_test_loader(args.data_dir, batch_size=args.batch_size, device=device)
-    original_mode, original_groups = model.config.execution_mode, model.config.cyclic_groups
-    if args.mode == "cyclic16":
-        model.config.execution_mode, model.config.cyclic_groups = "cyclic", 16
-    elif args.mode == "tp":
-        model.config.execution_mode = "jacobi"
-    rows = []
+    target_ce = None
+    native_path = args.native_result or args.output.with_name("eval_native.json")
+    if args.mode == "tp" and args.early_stop:
+        from studies.schedules.analyze import read_curve
+
+        native = read_curve(native_path, seed, arm, "native")
+        target_ce = min(math.log(ppl) for ppl in native.values())
+    binding = {
+        "checkpoint": checkpoint_files(args.model),
+        "cache_metadata": digest(args.data_dir / "cache_meta.json"),
+        "source": {name: digest(path) for name, path in source_files().items()},
+        "mode": args.mode,
+        "first_pass": args.first_pass,
+        "last_pass": args.last_pass,
+        "batch_size": args.batch_size,
+        "compiled": args.compile,
+        "early_stop": args.early_stop,
+        "min_passes": model.config.num_passes,
+        "target_ce": target_ce,
+        "native_result": digest(native_path) if target_ce is not None else None,
+    }
+    if target_ce is not None:
+        native_binding = json.loads(native_path.read_text()).get("binding", {})
+        for key in ("checkpoint", "cache_metadata"):
+            if key in native_binding and native_binding[key] != binding[key]:
+                raise ValueError(f"native reference {key} differs from this evaluation")
+    progress_path = args.output.with_suffix(".progress.json")
+    state = None
+    if progress_path.exists():
+        progress = json.loads(progress_path.read_text())
+        if progress["binding"] != binding:
+            raise ValueError(f"checkpoint, data, settings, or source differs from {progress_path}")
+        state = progress["state"]
+    interrupted = False
+
+    def request_stop(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    def save_state(state):
+        write_json(progress_path, {"binding": binding, "state": state})
+        if interrupted:
+            raise SystemExit(75)
+
+    previous_handler = signal.signal(signal.SIGUSR1, request_stop)
     try:
-        for passes in range(args.first_pass, args.last_pass + 1):
-            loss_sum, targets = evaluate_fixed_passes(model, loader, num_passes=passes)
-            if targets != PAPER_TEST_TARGETS:
-                raise RuntimeError(f"expected {PAPER_TEST_TARGETS} prediction targets, got {targets}")
-            rows.append({"n_passes": passes, "lm_ce": loss_sum / targets, "perplexity": math.exp(loss_sum / targets)})
-            print(json.dumps({"arm": arm, "mode": args.mode, **rows[-1]}), flush=True)
+        with execution(
+            model,
+            mode={"native": None, "cyclic16": "cyclic", "tp": "jacobi"}[args.mode],
+            groups=16 if args.mode == "cyclic16" else None,
+        ):
+            rows, state, stop = evaluate_curve(
+                model,
+                loader,
+                first_pass=args.first_pass,
+                last_pass=args.last_pass,
+                early_stop=args.early_stop,
+                min_passes=model.config.num_passes,
+                target_ce=target_ce,
+                state=state,
+                save_state=save_state,
+            )
     finally:
-        model.config.execution_mode, model.config.cyclic_groups = original_mode, original_groups
+        signal.signal(signal.SIGUSR1, previous_handler)
+    if any(row["n_tok"] != PAPER_TEST_TARGETS for row in rows):
+        raise RuntimeError(f"every endpoint must cover {PAPER_TEST_TARGETS} prediction targets")
+    if (
+        checkpoint_files(args.model) != binding["checkpoint"]
+        or {name: digest(path) for name, path in source_files().items()} != binding["source"]
+        or digest(args.data_dir / "cache_meta.json") != binding["cache_metadata"]
+        or (target_ce is not None and digest(native_path) != binding["native_result"])
+    ):
+        raise RuntimeError("checkpoint, data metadata, or source changed during evaluation")
+    for row in rows:
+        print(json.dumps({"arm": arm, "mode": args.mode, **row}), flush=True)
     result = {
         "compiled": args.compile,
         "protocol": "figure7a_sequential_final",
@@ -106,10 +183,21 @@ def _run(args, parser):
         "n_seq": len(loader.dataset),
         "n_tok": PAPER_TEST_TARGETS,
         "T": PAPER_SEQUENCE_LENGTH,
+        "cache_build": cache_meta.get("build"),
+        "binding": binding,
+        "batch_size": args.batch_size,
+        "effective_batch_size": state["batch_size"],
+        "stopping": {
+            "criterion": "within_1pct_native" if target_ce is not None else "plateau",
+            "enabled": args.early_stop,
+            "reached": stop is not None,
+            "min_passes": model.config.num_passes,
+            "reference_ce": target_ce,
+            "ceiling": args.last_pass,
+        },
         "rows": rows,
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + "\n")
+    write_json(args.output, result)
 
 
 if __name__ == "__main__":

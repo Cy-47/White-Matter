@@ -52,7 +52,7 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("ar", "configured"), default="ar")
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--ce-chunk", type=int, default=256)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--n-eval", type=int, default=0, help="0 scores the rest of the test split")
@@ -111,20 +111,11 @@ def _run(args, parser):
         )
         ids = torch.from_numpy(rows).to(device)
         hidden = None
-        try:
-            torch.cuda.reset_peak_memory_stats()
-            with attention_kernel_context(str(device)), model_autocast_context(str(device)):
-                hidden = forward_hidden(model, ids, args.mode)
-                ce = score_hidden(hidden, ids, model.lm_head.weight, args.ce_chunk)
-            torch.cuda.synchronize()
-        except torch.cuda.OutOfMemoryError:
-            del ids, rows, hidden
-            torch.cuda.empty_cache()
-            if count == 1:
-                raise
-            batch_size = max(1, count // 2)
-            print(f"OOM at batch={count}; retrying with batch={batch_size}", flush=True)
-            continue
+        torch.cuda.reset_peak_memory_stats()
+        with attention_kernel_context(str(device)), model_autocast_context(str(device)):
+            hidden = forward_hidden(model, ids, args.mode)
+            ce = score_hidden(hidden, ids, model.lm_head.weight, args.ce_chunk)
+        torch.cuda.synchronize()
         total_ce += ce
         total_tokens += count * (args.sequence_length - 1)
         offset += count

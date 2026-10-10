@@ -62,8 +62,8 @@ def validate_paper_training_recipe(recipe, expected_model) -> None:
             raise ValueError(f"paper study model {key} differs from the fixed protocol")
 
 
-def validate_paper_cache(cache_dir: str | Path) -> dict:
-    """Accept archived data or the public fixed-partition rebuild protocol.
+def validate_paper_cache(cache_dir: str | Path, *, allow_source_order: bool = False) -> dict:
+    """Accept archived data, fixed-partition rebuilds, or opted-in source order.
 
     Metadata and array layout are checked; neither route hashes the token array.
     A rebuild is not a claim of byte-for-byte equality with archived tokens.
@@ -89,7 +89,10 @@ def validate_paper_cache(cache_dir: str | Path) -> dict:
                 raise ValueError(f"rebuilt paper cache {key} must equal {value!r}")
         targets = [total // 8 + int(worker < total % 8) for worker in range(8)]
         build = meta["build"]
-        if "partition_protocol" in build:
+        if "ordering_protocol" in build:
+            if not allow_source_order or build["ordering_protocol"] != "continuous-source-v1":
+                raise ValueError("source-order cache requires explicit opt-in to different paper test rows")
+        elif "partition_protocol" in build:
             if (
                 build["partition_protocol"] != "fixed-eight-v1"
                 or build.get("num_partitions") != 8

@@ -4,6 +4,9 @@ from transformers import AutoConfig, AutoModelForCausalLM
 
 
 def load_complete_model(path: str, *, dtype):
+    from white_matter.models import register_models
+
+    register_models()
     config = AutoConfig.from_pretrained(path)
     if getattr(config, "white_matter_checkpoint_format", None) is not None:
         raise ValueError(

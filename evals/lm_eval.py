@@ -288,7 +288,7 @@ def main() -> None:
     parser.add_argument("--max-length", type=int, default=MAX_EVAL_CONTEXT_TOKENS)
     add_compile_argument(parser)
     parser.add_argument("--prefill-mode", choices=["cyclic", "jacobi", "autoregressive"])
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--num-fewshot", type=int, default=0)
     parser.add_argument("--log-samples", action="store_true", help="Save every prompt, generation, and score.")
     parser.add_argument(

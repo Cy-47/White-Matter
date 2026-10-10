@@ -123,6 +123,7 @@ def compile_evaluation(model: Any, *, eager_pass_loop: bool = False) -> None:
         for name in ("forward", "forward_jacobi"):
             if hasattr(block, name):
                 setattr(block, name, torch.compiler.disable(getattr(block, name), recursive=False))
+        model.model.norm.compile(dynamic=True, options=dict(_COMPILE_OPTIONS))
     # Likelihood scoring calls the backbone directly to bound vocabulary memory;
     # generation calls the complete LM. Nested calls trace into their caller.
     for entry in (model, model.model):

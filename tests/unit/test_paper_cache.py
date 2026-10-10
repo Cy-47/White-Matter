@@ -69,6 +69,20 @@ def test_archive_hash_check_remains_strict(tmp_path):
         validate_paper_cache(tmp_path)
 
 
+def test_source_order_cache_requires_explicit_opt_in(tmp_path, monkeypatch):
+    metadata = _metadata()
+    metadata["build"] = {"tool": "prepare_fineweb_edu.py", "ordering_protocol": "continuous-source-v1"}
+    (tmp_path / "cache_meta.json").write_text(json.dumps(metadata))
+    monkeypatch.setattr(np, "load", lambda *a, **kw: SimpleNamespace(shape=(9_772_625, 2048), dtype=np.dtype("int32")))
+    with pytest.raises(ValueError, match="explicit opt-in"):
+        validate_paper_cache(tmp_path)
+    assert validate_paper_cache(tmp_path, allow_source_order=True) == metadata
+    metadata["build"]["ordering_protocol"] = "unknown"
+    (tmp_path / "cache_meta.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="explicit opt-in"):
+        validate_paper_cache(tmp_path, allow_source_order=True)
+
+
 @pytest.mark.parametrize("workers", [1, 3, 8])
 def test_fixed_partition_metadata_accepts_any_worker_count(tmp_path, monkeypatch, workers):
     metadata = _metadata()

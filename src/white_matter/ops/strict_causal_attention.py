@@ -362,15 +362,19 @@ def _accelerated_attention(
 def _sdpa(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, keep: torch.Tensor, scale: float
 ) -> torch.Tensor:
-    return F.scaled_dot_product_attention(
-        query,
-        key.to(query.dtype),
-        value.to(query.dtype),
-        attn_mask=keep,
-        dropout_p=0.0,
-        scale=scale,
-        enable_gqa=True,
-    ).transpose(1, 2)
+    return (
+        F.scaled_dot_product_attention(
+            query,
+            key.to(query.dtype),
+            value.to(query.dtype),
+            attn_mask=keep,
+            dropout_p=0.0,
+            scale=scale,
+            enable_gqa=True,
+        )
+        .transpose(1, 2)
+        .to(query.dtype)
+    )
 
 
 def _flash_attention(

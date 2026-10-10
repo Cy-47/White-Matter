@@ -16,10 +16,10 @@ from white_matter.models import register_models
 from white_matter.models.white_matter.configuration_white_matter import WhiteMatterConfig
 
 
-def test_schedule_matrix_contains_exactly_48_valid_paper_recipes():
+def test_schedule_matrix_contains_exactly_64_valid_paper_recipes():
     register_models()
     paths = {path.resolve() for path in Path("studies/schedules/recipes").glob("seed*/*.yaml")}
-    assert len(paths) == len(SEEDS) * len(NO_GRAD) * len(GRAD) * len(MODES) == 48
+    assert len(paths) == len(SEEDS) * len(NO_GRAD) * len(GRAD) * len(MODES) == 64
     for seed in SEEDS:
         for no_grad in NO_GRAD:
             for grad in GRAD:
@@ -89,6 +89,8 @@ def test_fixed_pass_scorer_matches_direct_lm_ce_for_cyclic_and_jacobi():
         ("ng4_g2_c4", 96, 36),
         ("ng4_g1_c8", 128, 105),
         ("ng4_g2_c16", 96, None),
+        ("ng0_g1_c8", 32, 8),
+        ("ng0_g2_tp", 32, 12),
     ],
 )
 def test_extended_schedule_aggregation(tmp_path, monkeypatch, arm, horizon, crossing):
@@ -139,7 +141,7 @@ def test_extended_schedule_aggregation(tmp_path, monkeypatch, arm, horizon, cros
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="horizons differ"):
         analyze.collect(tmp_path)
-    payload["rows"] = payload["rows"][:32]
+    payload["rows"] = payload["rows"][: horizon - 1]
     path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="requires consecutive passes"):
         analyze.collect(tmp_path)

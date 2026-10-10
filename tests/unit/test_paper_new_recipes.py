@@ -7,10 +7,23 @@ import pytest
 import yaml
 
 from evals.paper import PAPER_MODELS, validate_checkpoint
+from studies.schedules.matrix import GRAD, MODES, SEEDS
+from studies.train_new import load_analysis_recipe
 from training.recipes import load_recipe
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPES = ROOT / "recipes/paper_new"
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+@pytest.mark.parametrize("grad", GRAD)
+@pytest.mark.parametrize("mode", MODES)
+def test_zero_no_grad_analysis_recipes_match_training_protocol(seed, grad, mode):
+    path = RECIPES / "schedules" / f"seed{seed}" / f"ng0_g{grad}_{mode}.yaml"
+    recipe = load_analysis_recipe(path)
+    assert (recipe.no_gradient_passes, recipe.gradient_passes, recipe.model.num_passes) == (0, grad, grad)
+    assert recipe.model.include_top_output is True
+    assert recipe.model.use_dummy_token is False
 
 
 def test_paper_new_recipes_preserve_matched_training_controls():

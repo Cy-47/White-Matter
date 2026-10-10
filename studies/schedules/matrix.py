@@ -1,4 +1,4 @@
-"""The closed 24-cell by two-seed Figure 7a recipe matrix."""
+"""The closed 32-cell by two-seed Figure 7a recipe matrix."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from studies.protocol import PAPER_SMALL_MODEL, validate_paper_training_recipe
 
 ROOT = Path(__file__).resolve().parent / "recipes"
 SEEDS = (1337, 1338)
-NO_GRAD = (1, 2, 4)
+NO_GRAD = (0, 1, 2, 4)
 GRAD = (1, 2)
 MODES = ("tp", "c4", "c8", "c16")
-_ARM = re.compile(r"ng([124])_g([12])_(tp|c4|c8|c16)\Z")
+_ARM = re.compile(r"ng([0124])_g([12])_(tp|c4|c8|c16)\Z")
 
 
 def evaluation_horizon(arm: str, mode: str) -> int:

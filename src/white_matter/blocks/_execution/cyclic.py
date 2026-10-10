@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 import torch.nn.functional as F
@@ -19,6 +19,16 @@ from . import resolve_passes
 
 if TYPE_CHECKING:
     from white_matter.blocks.white_matter import WhiteMatterBlock
+
+
+class _PassOptions(TypedDict):
+    metadata: tuple[CyclicAttentionMetadata, ...] | None
+    channel_major: bool
+    return_hidden_states: bool
+    consume_state: bool
+    pool_chunk_size: int
+    return_output: bool
+    output_final_state: bool
 
 
 def _prepare_cyclic_groups(
@@ -126,6 +136,7 @@ def forward_cyclic(
     output_final_state: bool = False,
     kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
     on_pass: Callable[[int, torch.Tensor], None] | None = None,
+    observe_passes: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
     """Run cyclic passes over strided token groups, refreshing KV after each group.
 
@@ -138,6 +149,10 @@ def forward_cyclic(
     if on_pass is not None and (torch.is_grad_enabled() or attention_mask is not None):
         raise ValueError("pass observation requires unpadded inference")
     n_iter, num_gradient_passes = resolve_passes(self.num_passes, num_passes, num_gradient_passes)
+    if observe_passes is not None and (
+        on_pass is None or any(type(p) is not int or not 1 <= p <= n_iter for p in observe_passes)
+    ):
+        raise ValueError("observe_passes requires a callback and passes inside the iteration range")
     if type(cyclic_groups) is not int or cyclic_groups < 1:
         raise ValueError("cyclic_groups must be a positive integer")
     if x.ndim != 3 or x.shape[1] < 1:
@@ -238,22 +253,37 @@ def forward_cyclic(
             execute_pass = training_pass.__get__(self) if torch.is_grad_enabled() else self.cyclic_pass
             for p in range(count):
                 last = p == count - 1
-                h, K, V, layer_hidden_states = execute_pass(
-                    x,
-                    K,
-                    V,
-                    dummy_token,
-                    *pass_inputs,
-                    metadata=metadata,
-                    channel_major=kv_cache is None and 1 < self.num_kv_channels < self.num_layers,
-                    return_hidden_states=detached and last and num_gradient_passes > 0,
-                    consume_state=detached,
-                    pool_chunk_size=64 if kv_cache is not None else 0,
-                    return_output=on_pass is not None or (last and (not detached or not num_gradient_passes)),
-                    output_final_state=output_final_state and last and (not detached or not num_gradient_passes),
-                )
-                if on_pass is not None:
+                observe = on_pass is not None and (observe_passes is None or p + 1 in observe_passes)
+                pass_options: _PassOptions = {
+                    "metadata": metadata,
+                    "channel_major": kv_cache is None and 1 < self.num_kv_channels < self.num_layers,
+                    "return_hidden_states": detached and last and num_gradient_passes > 0,
+                    "consume_state": detached,
+                    "pool_chunk_size": 64 if kv_cache is not None else 0,
+                    "return_output": last and (not detached or not num_gradient_passes),
+                    "output_final_state": output_final_state and last and (not detached or not num_gradient_passes),
+                }
+                if observe and not last:
+                    # Terminal-output compilation can round KV updates differently.
+                    # Observe a terminal branch while preserving the canonical prefix.
+                    observation_options = pass_options.copy()
+                    observation_options["return_output"] = True
+                    observed, _, _, _ = execute_pass(
+                        x,
+                        K.clone(),
+                        V.clone(),
+                        dummy_token,
+                        *pass_inputs,
+                        **observation_options,
+                    )
+                    assert observed is not None
+                    assert on_pass is not None
+                    on_pass(p + 1, observed[:, :length])
+                    del observed
+                h, K, V, layer_hidden_states = execute_pass(x, K, V, dummy_token, *pass_inputs, **pass_options)
+                if observe and last:
                     assert h is not None
+                    assert on_pass is not None
                     on_pass(p + 1, h[:, :length])
 
     assert h is not None

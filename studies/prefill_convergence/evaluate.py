@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--windows", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--count", type=int, default=192)
     parser.add_argument("--jacobi-passes", type=int, default=80)

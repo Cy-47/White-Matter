@@ -13,6 +13,28 @@ DEVICES = [
 ]
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("packed", [False, True])
+def test_reference_autocast_preserves_query_dtype_and_gradients(device, packed):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    torch.manual_seed(30)
+    q = torch.randn(2, 4, 7, 32, device=device, requires_grad=True)
+    k = torch.randn(2, 2, 7, 32, device=device, requires_grad=True)
+    v = torch.randn_like(k, requires_grad=True)
+    docs = torch.tensor([[0, 0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 1, 2, 2]], device=device) if packed else None
+    metadata = None if docs is None else prepare_strict_causal_metadata(docs, 7, use_dummy_token=False)
+    with torch.autocast(device, dtype=torch.bfloat16), sdpa_kernel(SDPBackend.MATH):
+        output = strict_causal_attention(q, k, v, metadata=metadata, backend="reference", use_dummy_token=False)
+    assert output.dtype == q.dtype
+    expected = oracle(q.bfloat16(), k.bfloat16(), v.bfloat16(), torch.zeros(2, device=device), False, docs)
+    torch.testing.assert_close(output, expected.float(), rtol=0.03, atol=0.02)
+    output.sum().backward()
+    for tensor in (q, k, v):
+        assert tensor.grad is not None
+        assert torch.isfinite(tensor.grad).all()
+
+
 def oracle(q, k, v, starts, dummy, docs=None, lengths=None):
     """Explicit per-query softmax, independent of FA alignment and packing."""
     batch, heads, count, dim = q.shape

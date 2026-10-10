@@ -8,11 +8,12 @@ import json
 import math
 from pathlib import Path
 
+from evals.pass_curve import stopping_pass
 from studies.protocol import PAPER_TEST_TARGETS
-from studies.schedules.matrix import GRAD, MODES, NO_GRAD, SEEDS, evaluation_horizon
+from studies.schedules.matrix import GRAD, MODES, NO_GRAD, SEEDS, arm_values, evaluation_horizon
 
 
-def _read_curve(path: Path, seed: int, arm: str, mode: str) -> dict[int, float]:
+def read_curve(path: Path, seed: int, arm: str, mode: str) -> dict[int, float]:
     result = json.loads(path.read_text())
     if (
         result.get("protocol") != "figure7a_sequential_final"
@@ -25,13 +26,39 @@ def _read_curve(path: Path, seed: int, arm: str, mode: str) -> dict[int, float]:
     curve = {int(row["n_passes"]): float(row["perplexity"]) for row in result["rows"]}
     count = len(result["rows"])
     minimum = evaluation_horizon(arm, mode)
-    if count < minimum or set(curve) != set(range(1, count + 1)) or (mode != "tp" and count != 32):
+    stopping = result.get("stopping", {})
+    adaptive = stopping.get("enabled") is True
+    if (
+        count == 0
+        or set(curve) != set(range(1, count + 1))
+        or (not adaptive and (count < minimum or (mode != "tp" and count != 32)))
+    ):
         raise ValueError(
             f"Figure 7a {mode} curve requires consecutive passes from 1 through {minimum}"
             f"{' or beyond' if mode == 'tp' else ''}: {path}"
         )
     if any(not math.isfinite(value) or value <= 0 for value in curve.values()):
         raise ValueError(f"invalid perplexity in {path}")
+    if adaptive:
+        no_grad, grad, _ = arm_values(arm)
+        target = stopping.get("reference_ce")
+        if (
+            stopping.get("criterion") != ("within_1pct_native" if mode == "tp" else "plateau")
+            or stopping.get("min_passes") != no_grad + grad
+            or type(stopping.get("ceiling")) is not int
+            or count > stopping["ceiling"]
+            or (mode == "tp" and (target is None or not math.isfinite(target)))
+            or (mode != "tp" and target is not None)
+        ):
+            raise ValueError(f"invalid stopping settings: {path}")
+        rows = [{"n_passes": p, "lm_ce": math.log(ppl)} for p, ppl in sorted(curve.items())]
+        stop = stopping_pass(rows, target_ce=target, min_passes=no_grad + grad)
+        if (
+            stopping.get("reached") != (stop is not None)
+            or (stop is not None and stop != count)
+            or (stop is None and count != stopping["ceiling"])
+        ):
+            raise ValueError(f"curve does not satisfy its stopping condition: {path}")
     return curve
 
 
@@ -43,7 +70,9 @@ def curve_metrics(native, cyclic16, tp) -> dict:
     return {
         "native_best_perplexity": best,
         "native_best_pass": best_pass,
-        "cyclic16_pass32_perplexity": cyclic16[32],
+        "cyclic16_pass32_perplexity": cyclic16.get(32),
+        "cyclic16_final_perplexity": cyclic16[max(cyclic16)],
+        "cyclic16_final_pass": max(cyclic16),
         "jacobi_passes_within_1pct": crossing,
         "jacobi_passes_within_1pct_censored": crossing is None,
         "jacobi_max_evaluated_pass": max(tp),
@@ -60,11 +89,11 @@ def collect(root: Path) -> tuple[list[dict], list[dict]]:
                 curves = []
                 for seed in SEEDS:
                     directory = root / f"seed{seed}" / arm
-                    native = _read_curve(directory / "eval_native.json", seed, arm, "native")
+                    native = read_curve(directory / "eval_native.json", seed, arm, "native")
                     cyclic16 = (
                         native
                         if mode == "c16"
-                        else _read_curve(
+                        else read_curve(
                             directory / "eval_cyclic16.json",
                             seed,
                             arm,
@@ -72,13 +101,22 @@ def collect(root: Path) -> tuple[list[dict], list[dict]]:
                         )
                     )
                     tp_path = directory / "eval_tp.json"
-                    tp = native if mode == "tp" and not tp_path.exists() else _read_curve(tp_path, seed, arm, "tp")
+                    tp = native if mode == "tp" and not tp_path.exists() else read_curve(tp_path, seed, arm, "tp")
                     curves.append((native, cyclic16, tp))
                     per_seed.append(dict(seed=seed, **identity, **curve_metrics(native, cyclic16, tp)))
-                if any(set(curve[2]) != set(curves[0][2]) for curve in curves[1:]):
+                adaptive = any(
+                    json.loads(path.read_text()).get("stopping", {}).get("enabled") is True
+                    for seed in SEEDS
+                    for path in (root / f"seed{seed}" / arm).glob("eval_*.json")
+                    if ".progress." not in path.name
+                )
+                if not adaptive and any(set(curve[2]) != set(curves[0][2]) for curve in curves[1:]):
                     raise ValueError(f"Figure 7a Jacobi pass horizons differ across seeds: {arm}")
                 means = [
-                    {p: sum(curve[index][p] for curve in curves) / len(curves) for p in curves[0][index]}
+                    {
+                        p: sum(curve[index][p] for curve in curves) / len(curves)
+                        for p in sorted(set.intersection(*(set(curve[index]) for curve in curves)))
+                    }
                     for index in range(3)
                 ]
                 averaged.append(dict(**identity, **curve_metrics(*means)))

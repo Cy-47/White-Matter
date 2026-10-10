@@ -20,7 +20,7 @@ parameter counts; evaluation counts parameters from each checkpoint.
 
 Analysis recipes are grouped in `rank/`, `schedules/`, and `shared_mixture/`.
 They retain the 20,000-step, batch-8 budgets of the original studies. The
-48 schedule recipes cover both seeds; rank has ten arms, and shared-mixture
+64 schedule recipes cover both seeds; rank has ten arms, and shared-mixture
 has one arm. The depth-causal control uses no dummy and only the available
 source prefix at each layer, so `include_top_output` remains false.
 

@@ -53,7 +53,7 @@ def main() -> None:
     parser.add_argument("--model", required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=128)
     add_compile_argument(parser)
     args = parser.parse_args()
     with execution_policy(args.compile):

@@ -63,6 +63,21 @@ def score_hidden(hidden, ids, weight, chunk_size=256) -> float:
     return float(-scores.double().sum())
 
 
+@torch.compiler.disable(recursive=False)
+def loss_sum(hidden, ids, weight, *, backend="torch", chunk_size=256) -> float:
+    """Keep scoring dispatch outside model graphs; CCE compiles its own kernels."""
+    if backend not in {"torch", "cce"}:
+        raise ValueError("loss backend must be torch or cce")
+    if backend == "cce" and hidden.is_cuda:
+        from cut_cross_entropy import linear_cross_entropy
+
+        from white_matter.modules.precision import model_autocast_context
+
+        with model_autocast_context(hidden.device):
+            return float(linear_cross_entropy(hidden, weight, ids, shift=1, reduction="sum", impl="cce_exact").double())
+    return score_hidden(hidden, ids, weight, chunk_size)
+
+
 @torch.inference_mode()
 def evaluate(model, loader, *, num_passes=None, loss_backend="torch", chunk_size=256):
     """Return summed CE and target count without averaging batch perplexities."""
@@ -74,24 +89,7 @@ def evaluate(model, loader, *, num_passes=None, loss_backend="torch", chunk_size
     for batch in loader:
         ids = batch["input_ids"].to(device)
         hidden = model.model(ids, num_passes=num_passes, use_cache=False).last_hidden_state
-        if loss_backend == "cce" and device.type == "cuda":
-            from cut_cross_entropy import linear_cross_entropy
-
-            from white_matter.modules.precision import model_autocast_context
-
-            with model_autocast_context(device):
-                total += float(
-                    linear_cross_entropy(
-                        hidden,
-                        model.lm_head.weight,
-                        ids,
-                        shift=True,
-                        reduction="sum",
-                        impl="cce_exact",
-                    ).double()
-                )
-        else:
-            total += score_hidden(hidden, ids, model.lm_head.weight, chunk_size)
+        total += loss_sum(hidden, ids, model.lm_head.weight, backend=loss_backend, chunk_size=chunk_size)
         count += ids.shape[0] * (ids.shape[1] - 1)
     if count == 0:
         raise ValueError("evaluation contains no prediction targets")

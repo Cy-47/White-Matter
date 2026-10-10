@@ -6,6 +6,15 @@ import json
 from pathlib import Path
 
 
+def _schedule_value(row, metric):
+    value = row.get(metric)
+    if metric == "jacobi_passes_within_1pct":
+        value = value or row.get("jacobi_max_evaluated_pass", 32)
+    elif metric == "cyclic16_final_perplexity":
+        value = value or row.get("cyclic16_pass32_perplexity")
+    return float(value) if value else float("nan")
+
+
 def plot(kind, source, output):
     import matplotlib
 
@@ -94,20 +103,17 @@ def plot(kind, source, output):
             ax.set_ylabel("Held-out perplexity")
         elif kind == "schedules":
             fig, axes = plt.subplots(1, 3, figsize=(11, 4))
-            metrics = ("native_best_perplexity", "cyclic16_pass32_perplexity", "jacobi_passes_within_1pct")
+            c16_metric = (
+                "cyclic16_final_perplexity"
+                if any(not row["cyclic16_pass32_perplexity"] for row in rows)
+                else "cyclic16_pass32_perplexity"
+            )
+            metrics = ("native_best_perplexity", c16_metric, "jacobi_passes_within_1pct")
             index = {(int(r["no_gradient_passes"]), int(r["gradient_passes"]), r["schedule"]): r for r in rows}
             pairs = sorted({(n, g) for n, g, _ in index})
             modes = list(dict.fromkeys(mode for _, _, mode in index))
             for ax, metric in zip(axes, metrics, strict=True):
-                values = np.array(
-                    [
-                        [
-                            float(index[n, g, m][metric] or index[n, g, m].get("jacobi_max_evaluated_pass", 32))
-                            for m in modes
-                        ]
-                        for n, g in pairs
-                    ]
-                )
+                values = np.array([[_schedule_value(index[n, g, m], metric) for m in modes] for n, g in pairs])
                 image = ax.imshow(values, aspect="auto")
                 for i, j in np.ndindex(values.shape):
                     row = index[*pairs[i], modes[j]]
@@ -119,6 +125,10 @@ def plot(kind, source, output):
                         if metric != metrics[-1]
                         else f"{values[i, j]:.0f}"
                     )
+                    if not np.isfinite(values[i, j]):
+                        text = "unobserved"
+                    elif metric == "cyclic16_final_perplexity":
+                        text += f"\np{row.get('cyclic16_final_pass') or 32}"
                     ax.text(j, i, text, ha="center", va="center", fontsize=8)
                 ax.set_xticks(range(len(modes)), modes)
                 ax.set_yticks(range(len(pairs)), [f"ng={n}, grad={g}" for n, g in pairs])
