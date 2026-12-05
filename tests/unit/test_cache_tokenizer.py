@@ -1,5 +1,6 @@
 """Exercise real tokenizer backends without downloading model artifacts."""
 
+import json
 import sys
 from types import SimpleNamespace
 
@@ -14,7 +15,9 @@ def test_missing_gigatoken_fails_explicitly(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "transformers",
-        SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda _: SimpleNamespace(eos_token_id=99))),
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=lambda _, **kwargs: SimpleNamespace(eos_token_id=99))
+        ),
     )
     with pytest.raises(ImportError, match="pip install.*gigatoken"):
         builder.load_tokenizer("gigatoken")
@@ -44,7 +47,7 @@ def test_real_backends_preserve_tokens_and_packed_rows(monkeypatch):
         ),
     )
     hf = transformers.PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<|endoftext|>")
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda _: hf)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda _, **kwargs: hf)
     fast = builder.load_tokenizer("gigatoken")
     kwargs = {"add_special_tokens": False, "return_attention_mask": False}
     assert fast(texts, **kwargs)["input_ids"] == hf(texts, **kwargs)["input_ids"]
@@ -87,3 +90,51 @@ def test_auto_does_not_hide_broken_installation(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", broken_import)
     with pytest.raises(ModuleNotFoundError, match="missing dependency"):
         builder.resolve_tokenizer_backend("auto")
+
+
+@pytest.mark.parametrize("revision", [None, "pinned-tokenizer-commit"])
+def test_hf_tokenizer_forwards_revision(monkeypatch, revision):
+    calls = []
+    tokenizer = SimpleNamespace(eos_token_id=0)
+
+    def from_pretrained(model, **kwargs):
+        calls.append((model, kwargs))
+        return tokenizer
+
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=from_pretrained))
+    )
+    assert builder.load_tokenizer("hf", revision=revision) is tokenizer
+    assert calls == [(builder.DEFAULT_MODEL, {"revision": revision})]
+
+
+def test_saved_tokenizer_builds_uint16_source_order_cache(tmp_path, monkeypatch):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    raw = tokenizers.Tokenizer(
+        tokenizers.models.WordLevel({"<eos>": 0, "<unk>": 1, "a": 2, "b": 3}, unk_token="<unk>")
+    )
+    raw.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>", unk_token="<unk>")
+    tokenizer_path = tmp_path / "tokenizer"
+    tokenizer.save_pretrained(tokenizer_path)
+
+    documents = [{"text": "a b a"}, {"text": "b a b b"}, {"text": "a b b a"}]
+    monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda *args, **kwargs: iter(documents)))
+    for name, value in {"SEQUENCE_LENGTH": 4, "TEXT_BATCH_SIZE": 2, "MIN_TEXT_CHARS": 1,
+                        "N_TRAIN": 1, "N_VAL": 1, "N_TEST": 1}.items():
+        monkeypatch.setattr(builder, name, value)
+    output = tmp_path / "cache"
+    builder.main(["--tokenizer", str(tokenizer_path), "--output", str(output)])
+
+    rows = np.load(output / "tokenized.npy")
+    assert rows.dtype == np.uint16
+    np.testing.assert_array_equal(rows, [[2, 3, 2, 0], [3, 2, 3, 3], [0, 2, 3, 3]])
+    meta = json.loads((output / "cache_meta.json").read_text())
+    assert meta["eos_id"] == 0
+    assert meta["dtype"] == "uint16"
+    assert meta["splits"] == {"n_train": 1, "n_val": 1, "n_test": 1}
+    assert meta["tokenizer"]["backend"] == "hf"
+    assert meta["tokenizer"]["vocab_size"] == 4
+    assert meta["tokenizer"]["eos_id"] == 0
+    assert "tokenizer_sha256" not in meta["tokenizer"]

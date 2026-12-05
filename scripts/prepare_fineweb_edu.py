@@ -54,12 +54,14 @@ def resolve_tokenizer_backend(backend: str) -> str:
     return "gigatoken"
 
 
-def load_tokenizer(backend: str):
+def load_tokenizer(backend: str, *, revision: str | None = None, path: Path | None = None):
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(DEFAULT_MODEL)
+    source = DEFAULT_MODEL if path is None else str(path)
+    options = {} if path is None else {"local_files_only": True}
+    tokenizer = AutoTokenizer.from_pretrained(source, revision=revision, **options)
     if tokenizer.eos_token_id is None:
-        raise ValueError(f"tokenizer {DEFAULT_MODEL!r} has no eos_token_id; EOS packing requires one")
+        raise ValueError(f"tokenizer {source!r} has no eos_token_id; EOS packing requires one")
     if backend == "gigatoken":
         try:
             import gigatoken
@@ -80,37 +82,35 @@ def tokenizer_metadata(backend: str) -> dict:
     return {"backend": backend, "versions": versions}
 
 
-def write_rows(dataset, tokenizer, out, *, n_target: int, row_offset: int = 0) -> tuple[int, int]:
-    packer = Packer(SEQUENCE_LENGTH, tokenizer.eos_token_id)
-    written = 0
-    docs_seen = 0
+def iter_packed_chunks(dataset, tokenizer, *, seq_len=SEQUENCE_LENGTH, buf=None):
+    """Pack source-order documents; yield at tokenizer-batch boundaries."""
+    packer = Packer(seq_len, tokenizer.eos_token_id, buf)
     texts = []
-
-    def flush() -> None:
-        nonlocal written, docs_seen, texts
-        for token_ids in tokenizer(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]:
-            docs_seen += 1
-            packer.add_doc(token_ids)
-        rows = packer.take_rows()[: n_target - written]
-        out[row_offset + written : row_offset + written + len(rows)] = rows
-        written += len(rows)
-        texts = []
-
     for sample in dataset:
         text = sample.get(DEFAULT_TEXT_FIELD)
-        if not text:
-            continue
-        text = text.strip()
-        if len(text) < MIN_TEXT_CHARS:
+        if not text or len(text := text.strip()) < MIN_TEXT_CHARS:
             continue
         texts.append(text)
-        if len(texts) < TEXT_BATCH_SIZE:
-            continue
-        flush()
+        if len(texts) == TEXT_BATCH_SIZE:
+            for ids in tokenizer(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]:
+                packer.add_doc(ids)
+            yield packer.take_rows(), list(packer.buf), len(texts)
+            texts = []
+    if texts:
+        for ids in tokenizer(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]:
+            packer.add_doc(ids)
+        yield packer.take_rows(), list(packer.buf), len(texts)
+
+
+def write_rows(dataset, tokenizer, out, *, n_target: int, row_offset: int = 0) -> tuple[int, int]:
+    written = docs_seen = 0
+    for rows, _, count in iter_packed_chunks(dataset, tokenizer, seq_len=SEQUENCE_LENGTH):
+        rows = rows[: n_target - written]
+        out[row_offset + written : row_offset + written + len(rows)] = rows
+        written += len(rows)
+        docs_seen += count
         if written >= n_target:
             break
-    if texts and written < n_target:
-        flush()
     return written, docs_seen
 
 
@@ -187,6 +187,7 @@ def partition_tasks(n_total: int, num_partitions: int = NUM_PARTITIONS) -> list[
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Build a 20B-token FineWeb-Edu cache.")
     ap.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    ap.add_argument("--tokenizer", type=Path, help="Directory containing a saved Hugging Face tokenizer.")
     ap.add_argument("--workers", type=int, default=8, help="Processes for --reproduce-paper-order (maximum 8).")
     ap.add_argument(
         "--reproduce-paper-order",
@@ -197,24 +198,40 @@ def parse_args(argv=None):
         "--tokenizer-backend",
         choices=("auto", "hf", "gigatoken"),
         default="auto",
-        help="auto uses Gigatoken when installed, otherwise Hugging Face",
+        help="auto uses Hugging Face for a saved tokenizer and prefers Gigatoken for Qwen",
     )
     args = ap.parse_args(argv)
     if args.workers < 1:
         ap.error("--workers must be positive")
+    if args.tokenizer is not None:
+        if not args.tokenizer.is_dir():
+            ap.error("--tokenizer must be an existing local directory")
+        if args.reproduce_paper_order:
+            ap.error("--tokenizer uses source-order packing and cannot be combined with --reproduce-paper-order")
     return args
 
 
-def main():
-    args = parse_args()
-    args.tokenizer_backend = resolve_tokenizer_backend(args.tokenizer_backend)
+def main(argv=None):
+    args = parse_args() if argv is None else parse_args(argv)
+    tokenizer_path = getattr(args, "tokenizer", None)
+    if tokenizer_path is not None and args.tokenizer_backend == "auto":
+        args.tokenizer_backend = "hf"
+    else:
+        args.tokenizer_backend = resolve_tokenizer_backend(args.tokenizer_backend)
 
     # Resolve the delimiter from the selected tokenizer rather than assuming
     # Qwen's EOS id. Workers load this same tokenizer and use its EOS token for
     # packing, so persisting the resolved value keeps downstream document masks
     # aligned.
-    metadata_tokenizer = load_tokenizer(args.tokenizer_backend)
+    metadata_tokenizer = load_tokenizer(args.tokenizer_backend, path=tokenizer_path)
     eos_id = int(metadata_tokenizer.eos_token_id)
+    dtype = np.dtype(np.int32)
+    tokenizer_info = tokenizer_metadata(args.tokenizer_backend)
+    if tokenizer_path is not None:
+        vocab = metadata_tokenizer.get_vocab()
+        if 0 <= min(min(vocab.values()), eos_id) and max(max(vocab.values()), eos_id) <= np.iinfo(np.uint16).max:
+            dtype = np.dtype(np.uint16)
+        tokenizer_info.update(vocab_size=len(vocab), eos_id=eos_id)
 
     n_total = N_TRAIN + N_VAL + N_TEST
     num_partitions = NUM_PARTITIONS
@@ -232,9 +249,9 @@ def main():
     print(f"mode={mode} tokenizer={args.tokenizer_backend} n_total={n_total}", flush=True)
 
     # Pre-allocate the output so the build never accumulates the full cache in memory.
-    est_gb = n_total * SEQUENCE_LENGTH * 4 / 1e9
-    print(f"allocating {tok_path} shape=({n_total},{SEQUENCE_LENGTH}) int32 (~{est_gb:.1f} GB)...", flush=True)
-    mm = np.lib.format.open_memmap(tok_path, mode="w+", dtype=np.int32, shape=(n_total, SEQUENCE_LENGTH))
+    est_gb = n_total * SEQUENCE_LENGTH * dtype.itemsize / 1e9
+    print(f"allocating {tok_path} shape=({n_total},{SEQUENCE_LENGTH}) {dtype} (~{est_gb:.1f} GB)...", flush=True)
+    mm = np.lib.format.open_memmap(tok_path, mode="w+", dtype=dtype, shape=(n_total, SEQUENCE_LENGTH))
     del mm  # workers reopen in r+ mode
 
     t0 = time.time()
@@ -262,8 +279,9 @@ def main():
     metadata = {
         "n_total": int(n_total),
         "max_length": SEQUENCE_LENGTH,
-        "model": DEFAULT_MODEL,
-        "tokenizer": tokenizer_metadata(args.tokenizer_backend),
+        "model": DEFAULT_MODEL if tokenizer_path is None else str(tokenizer_path.resolve()),
+        "tokenizer": tokenizer_info,
+        **({"dtype": dtype.name} if tokenizer_path is not None else {}),
         "dataset": DEFAULT_DATASET,
         "dataset_config": "",
         "dataset_split": DEFAULT_SPLIT,

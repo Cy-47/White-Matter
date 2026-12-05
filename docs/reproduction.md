@@ -83,6 +83,54 @@ This sample check does not establish equality for the entire corpus.
 The cache is written to `data/cache_fineweb_edu_20b_len2048`.
 Study commands validate the data settings and array layout.
 
+### Train the 32K or 16K byte-level BPE tokenizer
+
+Both tokenizers train on the continuous source-order cache of
+`karpathy/fineweb-edu-100b-shuffle`, packed with Qwen3-0.6B-Base and EOS 151643:
+
+```bash
+python scripts/prepare_fineweb_edu.py --tokenizer-backend gigatoken \
+  --output data/fineweb_edu_qwen_source_order
+python -m scripts.train_tokenizer \
+  --source-cache data/fineweb_edu_qwen_source_order \
+  --source-tokenizer /path/to/qwen3/tokenizer.json \
+  --output data/tokenizer_32k --vocab-size 32768
+```
+
+The trainer reads 128 evenly spaced windows of 8,192 rows from the 9,765,625
+training rows and keeps documents bounded by EOS in each window (2,092,448
+documents, 9,967,003,995 UTF-8 bytes in the historical sample). It uses Qwen3's
+normalizer and pre-tokenizer, the full byte alphabet, a minimum frequency of 2,
+and a maximum token length of 128. Both tokenizers place `<|endoftext|>` at
+ID 0. Pass `--vocab-size 16384 --output data/tokenizer_16k` for the 16K variant.
+Historical runs used `tokenizers==0.22.2` and `gigatoken==0.9.0`.
+
+Build a fresh cache with the saved tokenizer:
+
+```bash
+python scripts/prepare_fineweb_edu.py --tokenizer data/tokenizer_32k \
+  --output data/fineweb_edu_32k
+```
+
+The historical caches decoded and re-encoded each original Qwen split in source
+order into 2,048-token `uint16` rows, with remaining tokens stored in
+`train_tail.npy`, `val_tail.npy`, and `test_tail.npy`.
+
+| Vocabulary | Train rows / tail tokens | Validation rows / tail tokens | Test rows / tail tokens |
+| --- | ---: | ---: | ---: |
+| 32,768 | 9,963,421 / 374 | 2,040 / 1,268 | 5,098 / 1,787 |
+| 16,384 | 10,644,921 / 1,395 | 2,179 / 1,166 | 5,448 / 1,432 |
+
+Use the matching historical cache for exact split reproduction and keep its
+tails when copying or converting it.
+
+For a 32K training run, set `model.vocab_size: 32768`, `model.eos_token_id: 0`,
+`data.eos_token_id: 0`, and `data.tokenizer: data/tokenizer_32k` in the recipe,
+and pass the matching cache via `--data-dir`. Set
+`model.document_separator_token_id: 0` when the recipe uses EOS as a document
+separator. For 16K, set `model.vocab_size: 16384` and point to the 16K
+tokenizer and cache.
+
 ## Legacy checkpoint conversion
 
 Training in this repository exports Hugging Face checkpoints directly. For a
