@@ -182,26 +182,39 @@ class KVPool(nn.Module):
         )
 
     def _project_dynamic(self, stacked: torch.Tensor, mixer: _RoutedMixer) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, length, layers, width = stacked.shape
-        if (layers, width) != (self.num_layers, self.hidden_size):
-            raise ValueError(f"pool expected (*,*,{self.num_layers},{self.hidden_size}), got {tuple(stacked.shape)}")
+        batch, length = stacked.shape[:2]
+        repeated = stacked.ndim == 3
+        layers, width = self.num_layers, self.hidden_size
+        expected = (width,) if repeated else (layers, width)
+        if stacked.shape[2:] != expected:
+            raise ValueError(f"pool expected (*,*,{expected}), got {tuple(stacked.shape)}")
         k_router, v_router = mixer.k_router, mixer.v_router
         source = slice(k_router.source_start, None, k_router.layer_stride)
         channels = self.num_kv_channels
         rows = batch * length
         gains = torch.stack((self.pre_mix_k_weight, self.pre_mix_v_weight)).to(stacked.dtype)
         normed = F.rms_norm(stacked, (width,), None, self.rms_norm_eps)
-        context = normed[:, :, source].reshape(rows, k_router.num_sources * width)
         # Move each side's source gains into the matching router columns so
         # one context feeds both score matrices. The layer mixtures still use
         # the corresponding K/V source gains and independent signed scores.
         router_weight = torch.stack((k_router.linear.weight, v_router.linear.weight))
         router_weight = router_weight.view(2, channels * layers, k_router.num_sources, width)
-        router_weight = (router_weight * gains[:, None, source]).flatten(0, 1).flatten(1)
+        router_weight = router_weight * gains[:, None, source]
+        if repeated:
+            # Every router source receives the same normalized token.
+            router_weight = router_weight.sum(dim=2)
+            context = normed.reshape(rows, width)
+        else:
+            context = normed[:, :, source].reshape(rows, k_router.num_sources * width)
         bias = torch.cat((k_router.linear.bias, v_router.linear.bias))
-        scores = F.linear(context, router_weight, bias).view(rows, 2, channels, layers).transpose(0, 1)
-        premixed = normed.reshape(rows, layers, width) * gains[:, None]
-        mixed = torch.matmul(scores.to(premixed.dtype), premixed)
+        scores = F.linear(context, router_weight.flatten(0, 1).flatten(1), bias)
+        scores = scores.view(rows, 2, channels, layers).transpose(0, 1)
+        if repeated:
+            mixed_gain = torch.bmm(scores.reshape(2, rows * channels, layers).to(gains.dtype), gains)
+            mixed = (normed.reshape(1, rows, 1, width) * mixed_gain.view(2, rows, channels, width)).to(scores.dtype)
+        else:
+            premixed = normed.reshape(rows, layers, width) * gains[:, None]
+            mixed = torch.matmul(scores.to(premixed.dtype), premixed)
         mixed = F.rms_norm(mixed, (width,), None, self.mix_norm_eps)
         post = torch.stack((self.post_mix["k_gain"], self.post_mix["v_gain"])).to(mixed.dtype)
         mixed = (mixed * post[:, None]).transpose(1, 2).reshape(2 * channels, rows, width)
@@ -259,7 +272,9 @@ class KVPool(nn.Module):
             return output
         if dummy_token is not None:
             dummy = dummy_token.expand(stacked.shape[0], 1, -1)
-            dummy = dummy.to(stacked.dtype).unsqueeze(2).expand(-1, -1, self.num_layers, -1)
+            dummy = dummy.to(stacked.dtype)
+            if stacked.ndim == 4:
+                dummy = dummy.unsqueeze(2).expand(-1, -1, self.num_layers, -1)
             stacked = torch.cat((dummy, stacked), dim=1)
         if torch.is_grad_enabled() and stacked.requires_grad:
             K_channels, V_channels = checkpoint_pointwise(self._project, stacked)
@@ -269,6 +284,18 @@ class KVPool(nn.Module):
         # retaining promoted keys and casting them again at every layer read.
         K_channels = self._apply_k_norm_rope(K_channels, position_embeddings).to(V_channels.dtype)
         return K_channels, V_channels
+
+    def project_repeated_sequence(
+        self,
+        embeddings: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        *,
+        dummy_token: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build the initial bank from a token embedding shared by all source layers."""
+        if self._shared_context_mixer() is None:
+            embeddings = embeddings.unsqueeze(2).expand(-1, -1, self.num_layers, -1)
+        return self.project_sequence(embeddings, position_embeddings, dummy_token=dummy_token)
 
     def project_token(
         self,

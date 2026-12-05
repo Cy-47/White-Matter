@@ -235,7 +235,8 @@ def test_inference_pool_stores_the_keys_consumed_by_attention():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients():
+@pytest.mark.parametrize("repeated", [False, True])
+def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients(repeated):
     from white_matter.modules import KVPool
     from white_matter.modules.routing import _RoutedMixer
 
@@ -249,20 +250,25 @@ def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients():
             parameter.add_(torch.randn_like(parameter) * 0.2)
     separate = copy.deepcopy(grouped)
     separate.mixer = SeparateMixer(separate.mixer.k_router, separate.mixer.v_router)
-    states = torch.randn(2, 5, 7, 16, dtype=torch.float64)
+    shape = (2, 5, 16) if repeated else (2, 5, 7, 16)
+    states = torch.randn(shape, dtype=torch.float64)
     dummy = torch.randn(1, 1, 16, dtype=torch.float64)
     rope = tuple(torch.randn(1, 6, 8, dtype=torch.float64) for _ in range(2))
 
-    def run(pool):
+    def run(pool, fold):
         inputs = states.clone().requires_grad_()
         prefix = dummy.clone().requires_grad_()
-        keys, values = pool.project_sequence(inputs, rope, dummy_token=prefix)
+        if fold:
+            keys, values = pool.project_repeated_sequence(inputs, rope, dummy_token=prefix)
+        else:
+            source = inputs.unsqueeze(2).expand(-1, -1, 7, -1) if repeated else inputs
+            keys, values = pool.project_sequence(source, rope, dummy_token=prefix)
         values.mul_(0.8)
         objective = keys.square().mean() + values.square().mean()
         gradients = torch.autograd.grad(objective, (inputs, prefix, *pool.parameters()))
         return keys, values, gradients
 
-    torch.testing.assert_close(run(grouped), run(separate), rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(run(grouped, repeated), run(separate, False), rtol=1e-9, atol=1e-10)
 
 
 def test_grouped_pool_accepts_independent_router_source_views():

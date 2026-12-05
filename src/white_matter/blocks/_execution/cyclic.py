@@ -208,7 +208,6 @@ def forward_cyclic(
     q_pos_emb, k_pos_emb = self._prepare_rope(x, document_ids)
     # The explicit batched input preserves backward numerics across the compiled pass boundary.
     dummy_token = None if self.dummy_token is None else self.dummy_token.view(1, 1, -1).expand(x.shape[0], 1, -1)
-    L = self.kv_pool.num_layers
     pass_inputs = _prepare_cyclic_groups(self, T, cyclic_groups, q_pos_emb, k_pos_emb, x.device)
     metadata = None
     if document_ids is not None:
@@ -231,23 +230,20 @@ def forward_cyclic(
                     stop = min(start + 64, T + offset)
                     slots = torch.arange(start, stop, device=x.device)
                     rope = tuple(t[:, start:stop] for t in k_pos_emb)
-                    _write_pool(self, [initial[:, start:stop]] * L, K, V, slots, (rope[0], rope[1]))
+                    keys, values = self.kv_pool.project_repeated_sequence(initial[:, start:stop], (rope[0], rope[1]))
+                    K.index_copy_(3, slots, keys)
+                    V.index_copy_(3, slots, values)
                 del initial
-            elif detached:
-                # Detached initialization can broadcast embeddings across layers.
-                source = x.unsqueeze(2).expand(-1, -1, L, -1)
+            elif detached or not n_passes_no_grad:
+                K, V = self.kv_pool.project_repeated_sequence(x, k_pos_emb, dummy_token=dummy_token)
             else:
                 # Re-project detached layer inputs to reconnect pool parameters.
-                # Preserve the differentiated path's contiguous projection layout.
-                if not n_passes_no_grad:
-                    layer_hidden_states = x.unsqueeze(1).expand(-1, L, -1, -1).contiguous()
                 assert layer_hidden_states is not None
-                source = layer_hidden_states.transpose(1, 2).contiguous()
-            if kv_cache is None:
-                K, V = self.kv_pool.project_sequence(source, k_pos_emb, dummy_token=dummy_token)
-                if 1 < self.num_kv_channels < self.num_layers:
-                    K, V = _compact_channel_major(K, V, self.use_dummy_token)
-                del source
+                K, V = self.kv_pool.project_sequence(
+                    layer_hidden_states.transpose(1, 2).contiguous(), k_pos_emb, dummy_token=dummy_token
+                )
+            if kv_cache is None and 1 < self.num_kv_channels < self.num_layers:
+                K, V = _compact_channel_major(K, V, self.use_dummy_token)
             # Nested regions require functional outputs. Inference publishes
             # into caller-owned KV storage and is traced into the outer graph.
             execute_pass = training_pass.__get__(self) if torch.is_grad_enabled() else self.cyclic_pass
