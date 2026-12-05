@@ -235,23 +235,15 @@ def test_inference_pool_stores_the_keys_consumed_by_attention():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("repeated", [False, True])
-def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients(repeated):
+def test_folded_initial_pool_preserves_independent_routes_and_gradients():
     from white_matter.modules import KVPool
-    from white_matter.modules.routing import _RoutedMixer
-
-    class SeparateMixer(_RoutedMixer):
-        pass
 
     torch.manual_seed(17)
-    grouped = KVPool(16, 2, 8, 7, 3, router_layer_stride=3).double()
+    pool = KVPool(16, 2, 8, 7, 3, router_layer_stride=3).double()
     with torch.no_grad():
-        for parameter in grouped.parameters():
+        for parameter in pool.parameters():
             parameter.add_(torch.randn_like(parameter) * 0.2)
-    separate = copy.deepcopy(grouped)
-    separate.mixer = SeparateMixer(separate.mixer.k_router, separate.mixer.v_router)
-    shape = (2, 5, 16) if repeated else (2, 5, 7, 16)
-    states = torch.randn(shape, dtype=torch.float64)
+    states = torch.randn(2, 5, 16, dtype=torch.float64)
     dummy = torch.randn(1, 1, 16, dtype=torch.float64)
     rope = tuple(torch.randn(1, 6, 8, dtype=torch.float64) for _ in range(2))
 
@@ -261,17 +253,17 @@ def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients(repeate
         if fold:
             keys, values = pool.project_repeated_sequence(inputs, rope, dummy_token=prefix)
         else:
-            source = inputs.unsqueeze(2).expand(-1, -1, 7, -1) if repeated else inputs
+            source = inputs.unsqueeze(2).expand(-1, -1, 7, -1)
             keys, values = pool.project_sequence(source, rope, dummy_token=prefix)
         values.mul_(0.8)
         objective = keys.square().mean() + values.square().mean()
         gradients = torch.autograd.grad(objective, (inputs, prefix, *pool.parameters()))
         return keys, values, gradients
 
-    torch.testing.assert_close(run(grouped, repeated), run(separate, False), rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(run(pool, True), run(copy.deepcopy(pool), False), rtol=1e-9, atol=1e-10)
 
 
-def test_grouped_pool_accepts_independent_router_source_views():
+def test_folded_pool_accepts_independent_router_source_views():
     from white_matter.modules import KVPool
     from white_matter.modules.routing import Router, _RoutedMixer
 
@@ -282,7 +274,34 @@ def test_grouped_pool_accepts_independent_router_source_views():
     with torch.no_grad():
         for router in (k_router, v_router):
             router.linear.weight.normal_()
-    states = torch.randn(2, 5, 7, 16, dtype=torch.float64)
-    actual = pool._project(states)
-    expected = pool._project_separate(states)
+    embeddings = torch.randn(2, 5, 16, dtype=torch.float64)
+    rope = tuple(torch.randn(1, 5, 8, dtype=torch.float64) for _ in range(2))
+    actual = pool.project_repeated_sequence(embeddings, rope)
+    expected = pool.project_sequence(embeddings.unsqueeze(2).expand(-1, -1, 7, -1), rope)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("training", "grad", "opt_in", "expected_calls"),
+    [(False, False, False, 0), (False, False, True, 1), (True, False, True, 0), (False, True, True, 0)],
+)
+def test_cyclic_bootstrap_folding_requires_inference_opt_in(monkeypatch, training, grad, opt_in, expected_calls):
+    from examples.feedback_block import make_block
+
+    block = make_block().train(training)
+    block.kv_pool.fold_repeated_initialization = opt_in
+    calls = []
+    original = block.kv_pool.project_repeated_sequence
+
+    def record(*args, **kwargs):
+        calls.append(args[0].shape)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(block.kv_pool, "project_repeated_sequence", record)
+    x = torch.randn(2, 16, 32, requires_grad=grad)
+    with torch.set_grad_enabled(grad):
+        output, _ = block(x, cyclic_groups=4, num_passes=1, num_gradient_passes=int(grad))
+        if grad:
+            output.square().mean().backward()
+            assert x.grad is not None
+    assert len(calls) == expected_calls

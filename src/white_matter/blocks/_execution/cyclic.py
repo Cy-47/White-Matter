@@ -208,6 +208,8 @@ def forward_cyclic(
     q_pos_emb, k_pos_emb = self._prepare_rope(x, document_ids)
     # The explicit batched input preserves backward numerics across the compiled pass boundary.
     dummy_token = None if self.dummy_token is None else self.dummy_token.view(1, 1, -1).expand(x.shape[0], 1, -1)
+    layers = self.kv_pool.num_layers
+    fold_initialization = self.kv_pool._folds_initialization()
     pass_inputs = _prepare_cyclic_groups(self, T, cyclic_groups, q_pos_emb, k_pos_emb, x.device)
     metadata = None
     if document_ids is not None:
@@ -230,14 +232,25 @@ def forward_cyclic(
                     stop = min(start + 64, T + offset)
                     slots = torch.arange(start, stop, device=x.device)
                     rope = tuple(t[:, start:stop] for t in k_pos_emb)
-                    keys, values = self.kv_pool.project_repeated_sequence(initial[:, start:stop], (rope[0], rope[1]))
-                    K.index_copy_(3, slots, keys)
-                    V.index_copy_(3, slots, values)
+                    embeddings = initial[:, start:stop]
+                    if fold_initialization:
+                        keys, values = self.kv_pool.project_repeated_sequence(embeddings, (rope[0], rope[1]))
+                        K.index_copy_(3, slots, keys)
+                        V.index_copy_(3, slots, values)
+                    else:
+                        _write_pool(self, [embeddings] * layers, K, V, slots, (rope[0], rope[1]))
                 del initial
-            elif detached or not n_passes_no_grad:
+            elif detached and fold_initialization:
                 K, V = self.kv_pool.project_repeated_sequence(x, k_pos_emb, dummy_token=dummy_token)
+            elif detached:
+                source = x.unsqueeze(2).expand(-1, -1, layers, -1)
+                K, V = self.kv_pool.project_sequence(source, k_pos_emb, dummy_token=dummy_token)
+                del source
             else:
                 # Re-project detached layer inputs to reconnect pool parameters.
+                # Keep the differentiated path's contiguous projection layout.
+                if not n_passes_no_grad:
+                    layer_hidden_states = x.unsqueeze(1).expand(-1, layers, -1, -1).contiguous()
                 assert layer_hidden_states is not None
                 K, V = self.kv_pool.project_sequence(
                     layer_hidden_states.transpose(1, 2).contiguous(), k_pos_emb, dummy_token=dummy_token

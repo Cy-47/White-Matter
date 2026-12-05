@@ -34,7 +34,12 @@ class KVMixer(Protocol):
 
 
 class KVPool(nn.Module):
-    """Shared rank-k K/V channels with the routing used by all paper recipes."""
+    """Shared rank-k K/V channels with the routing used by all paper recipes.
+
+    Set `fold_repeated_initialization` before compiling to opt into the
+    folded bootstrap for cyclic inference. The fold reassociates BF16
+    operations, so validate it on the checkpoint and prompts you serve.
+    """
 
     def __init__(
         self,
@@ -61,6 +66,7 @@ class KVPool(nn.Module):
         self.num_key_value_heads = num_key_value_heads
         self.mix_norm_eps = 1.0e-4
         self.rms_norm_eps = float(rms_norm_eps)
+        self.fold_repeated_initialization = False
 
         self.mixer = (
             mixer
@@ -109,13 +115,17 @@ class KVPool(nn.Module):
                 return mixer
         return None
 
-    def _project(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mixer = self._shared_context_mixer()
-        if mixer is not None:
-            return self._project_dynamic(stacked, mixer)
-        return self._project_separate(stacked)
+    def _folds_initialization(self) -> bool:
+        return (
+            self.fold_repeated_initialization
+            and not self.training
+            and not torch.is_grad_enabled()
+            and self._shared_context_mixer() is not None
+        )
 
-    def _project_separate(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _project(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if stacked.ndim == 3:
+            return self._project_repeated(stacked, cast(_RoutedMixer, self.mixer))
         # Mix (B,T,L,D) source-layer inputs into (B,T,k,D) channels before projection.
         fixed_source = not self.training and not torch.is_grad_enabled() and type(self.mixer) is FixedSourceMixer
         if fixed_source:
@@ -181,40 +191,26 @@ class KVPool(nn.Module):
             V_by_channel.view(channel_shape).permute(1, 0, 3, 2, 4).contiguous(),
         )
 
-    def _project_dynamic(self, stacked: torch.Tensor, mixer: _RoutedMixer) -> tuple[torch.Tensor, torch.Tensor]:
-        batch, length = stacked.shape[:2]
-        repeated = stacked.ndim == 3
-        layers, width = self.num_layers, self.hidden_size
-        expected = (width,) if repeated else (layers, width)
-        if stacked.shape[2:] != expected:
-            raise ValueError(f"pool expected (*,*,{expected}), got {tuple(stacked.shape)}")
+    def _project_repeated(self, embeddings: torch.Tensor, mixer: _RoutedMixer) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, length, width = embeddings.shape
+        if width != self.hidden_size:
+            raise ValueError(f"pool expected embedding width {self.hidden_size}, got {width}")
         k_router, v_router = mixer.k_router, mixer.v_router
         source = slice(k_router.source_start, None, k_router.layer_stride)
-        channels = self.num_kv_channels
+        layers, channels = self.num_layers, self.num_kv_channels
         rows = batch * length
-        gains = torch.stack((self.pre_mix_k_weight, self.pre_mix_v_weight)).to(stacked.dtype)
-        normed = F.rms_norm(stacked, (width,), None, self.rms_norm_eps)
-        # Move each side's source gains into the matching router columns so
-        # one context feeds both score matrices. The layer mixtures still use
-        # the corresponding K/V source gains and independent signed scores.
+        gains = torch.stack((self.pre_mix_k_weight, self.pre_mix_v_weight)).to(embeddings.dtype)
+        normed = F.rms_norm(embeddings, (width,), None, self.rms_norm_eps)
+        # Identical source embeddings let us sum each router's gain-adjusted
+        # source blocks before applying the weight to the shared context.
         router_weight = torch.stack((k_router.linear.weight, v_router.linear.weight))
         router_weight = router_weight.view(2, channels * layers, k_router.num_sources, width)
-        router_weight = router_weight * gains[:, None, source]
-        if repeated:
-            # Every router source receives the same normalized token.
-            router_weight = router_weight.sum(dim=2)
-            context = normed.reshape(rows, width)
-        else:
-            context = normed[:, :, source].reshape(rows, k_router.num_sources * width)
+        router_weight = (router_weight * gains[:, None, source]).sum(dim=2).flatten(0, 1)
         bias = torch.cat((k_router.linear.bias, v_router.linear.bias))
-        scores = F.linear(context, router_weight.flatten(0, 1).flatten(1), bias)
+        scores = F.linear(normed.reshape(rows, width), router_weight, bias)
         scores = scores.view(rows, 2, channels, layers).transpose(0, 1)
-        if repeated:
-            mixed_gain = torch.bmm(scores.reshape(2, rows * channels, layers).to(gains.dtype), gains)
-            mixed = (normed.reshape(1, rows, 1, width) * mixed_gain.view(2, rows, channels, width)).to(scores.dtype)
-        else:
-            premixed = normed.reshape(rows, layers, width) * gains[:, None]
-            mixed = torch.matmul(scores.to(premixed.dtype), premixed)
+        mixed_gain = torch.bmm(scores.reshape(2, rows * channels, layers).to(gains.dtype), gains)
+        mixed = (normed.reshape(1, rows, 1, width) * mixed_gain.view(2, rows, channels, width)).to(scores.dtype)
         mixed = F.rms_norm(mixed, (width,), None, self.mix_norm_eps)
         post = torch.stack((self.post_mix["k_gain"], self.post_mix["v_gain"])).to(mixed.dtype)
         mixed = (mixed * post[:, None]).transpose(1, 2).reshape(2 * channels, rows, width)
@@ -302,7 +298,6 @@ class KVPool(nn.Module):
         layer_hidden_inputs: list[torch.Tensor],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Separate products avoid packing the banks for a single decode step.
-        K_channels, V_channels = self._project_separate(torch.stack(layer_hidden_inputs, dim=2))
+        K_channels, V_channels = self._project(torch.stack(layer_hidden_inputs, dim=2))
         K_channels = self._apply_k_norm_rope(K_channels, position_embeddings).to(V_channels.dtype)
         return K_channels.transpose(0, 1).contiguous(), V_channels.transpose(0, 1).contiguous()
