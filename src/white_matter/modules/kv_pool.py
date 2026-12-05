@@ -94,7 +94,28 @@ class KVPool(nn.Module):
         nn.init.normal_(self.v_proj_weight, mean=0.0, std=init_std)
         self.k_norm_weight = nn.Parameter(torch.ones(num_kv_channels, self.head_dim))
 
+    def _shared_context_mixer(self) -> _RoutedMixer | None:
+        mixer = self.mixer
+        if type(mixer) is _RoutedMixer:
+            k_router, v_router = mixer.k_router, mixer.v_router
+            if (
+                type(k_router) is Router
+                and type(v_router) is Router
+                and k_router.dynamic
+                and v_router.dynamic
+                and k_router.layer_stride == v_router.layer_stride
+                and k_router.source_start == v_router.source_start
+            ):
+                return mixer
+        return None
+
     def _project(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mixer = self._shared_context_mixer()
+        if mixer is not None:
+            return self._project_dynamic(stacked, mixer)
+        return self._project_separate(stacked)
+
+    def _project_separate(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # Mix (B,T,L,D) source-layer inputs into (B,T,k,D) channels before projection.
         fixed_source = not self.training and not torch.is_grad_enabled() and type(self.mixer) is FixedSourceMixer
         if fixed_source:
@@ -160,6 +181,39 @@ class KVPool(nn.Module):
             V_by_channel.view(channel_shape).permute(1, 0, 3, 2, 4).contiguous(),
         )
 
+    def _project_dynamic(self, stacked: torch.Tensor, mixer: _RoutedMixer) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, length, layers, width = stacked.shape
+        if (layers, width) != (self.num_layers, self.hidden_size):
+            raise ValueError(f"pool expected (*,*,{self.num_layers},{self.hidden_size}), got {tuple(stacked.shape)}")
+        k_router, v_router = mixer.k_router, mixer.v_router
+        source = slice(k_router.source_start, None, k_router.layer_stride)
+        channels = self.num_kv_channels
+        rows = batch * length
+        gains = torch.stack((self.pre_mix_k_weight, self.pre_mix_v_weight)).to(stacked.dtype)
+        normed = F.rms_norm(stacked, (width,), None, self.rms_norm_eps)
+        context = normed[:, :, source].reshape(rows, k_router.num_sources * width)
+        # Move each side's source gains into the matching router columns so
+        # one context feeds both score matrices. The layer mixtures still use
+        # the corresponding K/V source gains and independent signed scores.
+        router_weight = torch.stack((k_router.linear.weight, v_router.linear.weight))
+        router_weight = router_weight.view(2, channels * layers, k_router.num_sources, width)
+        router_weight = (router_weight * gains[:, None, source]).flatten(0, 1).flatten(1)
+        bias = torch.cat((k_router.linear.bias, v_router.linear.bias))
+        scores = F.linear(context, router_weight, bias).view(rows, 2, channels, layers).transpose(0, 1)
+        premixed = normed.reshape(rows, layers, width) * gains[:, None]
+        mixed = torch.matmul(scores.to(premixed.dtype), premixed)
+        mixed = F.rms_norm(mixed, (width,), None, self.mix_norm_eps)
+        post = torch.stack((self.post_mix["k_gain"], self.post_mix["v_gain"])).to(mixed.dtype)
+        mixed = (mixed * post[:, None]).transpose(1, 2).reshape(2 * channels, rows, width)
+        projection = torch.cat((self.k_proj_weight, self.v_proj_weight))
+        projected = torch.bmm(mixed, projection.transpose(1, 2))
+        shape = (2, channels, batch, length, self.num_key_value_heads, self.head_dim)
+        sides = projected.view(shape).permute(0, 2, 1, 4, 3, 5)
+        return (
+            sides[0].clone(memory_format=torch.contiguous_format),
+            sides[1].clone(memory_format=torch.contiguous_format),
+        )
+
     def _apply_k_norm_rope(
         self,
         K_channels: torch.Tensor,
@@ -221,6 +275,7 @@ class KVPool(nn.Module):
         layer_hidden_inputs: list[torch.Tensor],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        K_channels, V_channels = self._project(torch.stack(layer_hidden_inputs, dim=2))
+        # Separate products avoid packing the banks for a single decode step.
+        K_channels, V_channels = self._project_separate(torch.stack(layer_hidden_inputs, dim=2))
         K_channels = self._apply_k_norm_rope(K_channels, position_embeddings).to(V_channels.dtype)
         return K_channels.transpose(0, 1).contiguous(), V_channels.transpose(0, 1).contiguous()

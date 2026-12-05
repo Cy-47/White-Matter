@@ -233,3 +233,50 @@ def test_inference_pool_stores_the_keys_consumed_by_attention():
     assert expected[0].dtype == expected[1].dtype == torch.bfloat16
     assert actual[0].dtype == actual[1].dtype == torch.bfloat16
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_grouped_dynamic_pool_preserves_independent_routes_and_gradients():
+    from white_matter.modules import KVPool
+    from white_matter.modules.routing import _RoutedMixer
+
+    class SeparateMixer(_RoutedMixer):
+        pass
+
+    torch.manual_seed(17)
+    grouped = KVPool(16, 2, 8, 7, 3, router_layer_stride=3).double()
+    with torch.no_grad():
+        for parameter in grouped.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.2)
+    separate = copy.deepcopy(grouped)
+    separate.mixer = SeparateMixer(separate.mixer.k_router, separate.mixer.v_router)
+    states = torch.randn(2, 5, 7, 16, dtype=torch.float64)
+    dummy = torch.randn(1, 1, 16, dtype=torch.float64)
+    rope = tuple(torch.randn(1, 6, 8, dtype=torch.float64) for _ in range(2))
+
+    def run(pool):
+        inputs = states.clone().requires_grad_()
+        prefix = dummy.clone().requires_grad_()
+        keys, values = pool.project_sequence(inputs, rope, dummy_token=prefix)
+        values.mul_(0.8)
+        objective = keys.square().mean() + values.square().mean()
+        gradients = torch.autograd.grad(objective, (inputs, prefix, *pool.parameters()))
+        return keys, values, gradients
+
+    torch.testing.assert_close(run(grouped), run(separate), rtol=1e-9, atol=1e-10)
+
+
+def test_grouped_pool_accepts_independent_router_source_views():
+    from white_matter.modules import KVPool
+    from white_matter.modules.routing import Router, _RoutedMixer
+
+    torch.manual_seed(19)
+    k_router = Router(7, 16, 3, router_prior="cyclic", layer_stride=2)
+    v_router = Router(7, 16, 3, router_prior="cyclic", layer_stride=3)
+    pool = KVPool(16, 2, 8, 7, 3, mixer=_RoutedMixer(k_router, v_router)).double()
+    with torch.no_grad():
+        for router in (k_router, v_router):
+            router.linear.weight.normal_()
+    states = torch.randn(2, 5, 7, 16, dtype=torch.float64)
+    actual = pool._project(states)
+    expected = pool._project_separate(states)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
