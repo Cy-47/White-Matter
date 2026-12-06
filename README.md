@@ -1,4 +1,9 @@
-# WhiteMatter
+<center>
+<h1>WhiteMatter</h1>
+All-to-All Cross Layer Connections via KV Source Mixing
+</center>
+
+![](docs/assets/whitematter_brain.webp)
 
 Implementation of [WhiteMatter: All-to-All Cross-Layer Connections via KV Source Mixing](https://arxiv.org/abs/2608.18486). WhiteMatter lets each Transformer layer attend to a learned mixture of past-token states from every depth. Multiple layers can share a KV channel, reducing cache size. Cyclic iteration makes the feedback connections parallelizable during training and prefill.
 
