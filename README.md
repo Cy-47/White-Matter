@@ -1,7 +1,7 @@
-<center>
-<h1>WhiteMatter</h1>
-All-to-All Cross Layer Connections via KV Source Mixing
-</center>
+<div align="center">
+  <h1>WhiteMatter</h1>
+  <p>All-to-All Cross Layer Connections via KV Source Mixing</p>
+</div>
 
 ![](docs/assets/whitematter_brain.webp)
 
