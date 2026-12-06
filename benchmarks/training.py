@@ -17,6 +17,7 @@ from training.distributed import initialize_all_reduce, setup_distributed
 from training.optim import build_optimizers, step_optimizers
 from training.precision import configure_precision
 from training.recipes import load_recipe
+from training.schedules import PassSampler
 from training.step import prepare_training_forward, training_gradients
 from white_matter.compilation import add_compile_argument
 
@@ -36,14 +37,21 @@ def synthetic_batches(recipe, batch_size, *, device, rank, count):
     return batches
 
 
+def benchmark_pass_sampler(recipe):
+    """Measure steady mixture throughput independently of training pass order."""
+    if recipe.pass_mixture is not None:
+        recipe = replace(recipe, pass_mixture=replace(recipe.pass_mixture, order="shuffled"))
+    return PassSampler(recipe)
+
+
 def benchmark(args):
+    recipe = load_recipe(args.model)
     rank, world, local_rank, device, _ = setup_distributed()
     if not torch.cuda.is_available():
         raise RuntimeError("training benchmark requires CUDA")
     if world != args.world_size:
         raise RuntimeError("worker world size differs from the requested workload")
     initialize_all_reduce(device)
-    recipe = load_recipe(args.model)
     recipe = replace(
         recipe,
         seed=args.seed,
@@ -84,21 +92,35 @@ def benchmark(args):
         recipe, args.batch_size, device=device, rank=rank, count=max(2, recipe.gradient_accumulation_steps)
     )
     update_index = 0
+    pass_sampler = benchmark_pass_sampler(recipe)
+    checked_choices = set()
 
     def step():
         nonlocal update_index
+        choice = pass_sampler.at(update_index)
         inputs = (batches[(update_index + i) % len(batches)] for i in range(recipe.gradient_accumulation_steps))
         loss, norm = training_gradients(
-            model, runner, optimizers, inputs, recipe, world=world, check_gradients=update_index == 0
+            model,
+            runner,
+            optimizers,
+            inputs,
+            recipe,
+            world=world,
+            check_gradients=choice not in checked_choices,
+            pass_choice=choice,
         )
         if not torch.isfinite(norm) or not math.isfinite(loss):
             raise RuntimeError("nonfinite training loss or gradient norm")
         step_optimizers(optimizers)
+        checked_choices.add(choice)
         update_index += 1
         return loss, float(norm)
 
-    for _ in range(args.warmups):
+    block_size = recipe.pass_mixture.block_size if recipe.pass_mixture else 1
+    for _ in range(max(args.warmups, 2 * block_size) if recipe.pass_mixture else args.warmups):
         loss, norm = step()
+    if recipe.pass_mixture:
+        update_index = ((update_index + block_size - 1) // block_size) * block_size
     print(f"warmup complete: loss={loss:.6f} gradient_norm={norm:.6f}", flush=True)
     torch.cuda.synchronize(device)
     setup_memory = {
@@ -128,7 +150,8 @@ def benchmark(args):
         torch.cuda.reset_peak_memory_stats(device)
         with MemoryMonitor(local_rank) as monitor, compiler_guard:
             start = time.perf_counter()
-            loss, norm = step()
+            for _ in range(block_size):
+                loss, norm = step()
             torch.cuda.synchronize(device)
             seconds = time.perf_counter() - start
         memory = dict(
@@ -159,8 +182,9 @@ def benchmark(args):
     resolved["model"] = recipe.model.to_dict()
     return {
         "training": summarize(
-            seconds, args.batch_size * args.prompt_length * world * recipe.gradient_accumulation_steps
+            seconds, block_size * args.batch_size * args.prompt_length * world * recipe.gradient_accumulation_steps
         ),
+        "measurement_steps_per_sample": block_size,
         "memory": memory,
         "ranks": ranks,
         "parameters": model.num_parameters(),

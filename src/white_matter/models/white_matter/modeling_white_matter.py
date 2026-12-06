@@ -27,7 +27,7 @@ class WhiteMatterDecoder(DecoderPreTrainedModel):
     Decoder-level layers belong here; the block contains the feedback layers.
     """
 
-    _no_split_modules = ["FeedbackDecoderLayer"]
+    _no_split_modules = ["FeedbackDecoderLayer", "Qwen3DecoderLayer"]
     # Research models may replace the pool without duplicating the decoder,
     # attention schedule, or cache implementation.
     pool_class = KVPool
@@ -90,7 +90,6 @@ class WhiteMatterDecoder(DecoderPreTrainedModel):
         document_ids: torch.Tensor | None = None,
         checkpoint_chunk_size: int = 0,
         backward_batch_size: int = 0,
-        split_state_vjp: bool = True,
         past_key_values: DecoderCache | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -149,7 +148,6 @@ class WhiteMatterDecoder(DecoderPreTrainedModel):
                     document_ids=document_ids,
                     checkpoint_chunk_size=checkpoint_chunk_size,
                     backward_batch_size=backward_batch_size,
-                    split_state_vjp=split_state_vjp,
                 )
             )
         elif mode == "jacobi":
@@ -183,6 +181,8 @@ class WhiteMatterDecoder(DecoderPreTrainedModel):
                     *(tensor[..., prefix:, :].flatten(1, 2) for tensor in final_state), self.config.num_pre_layers
                 )
         else:
+            if checkpoint_chunk_size:
+                raise ValueError("cyclic execution does not support autoregressive checkpoint chunks")
             groups = self.config.cyclic_groups if cyclic_groups is None else cyclic_groups
             if type(groups) is not int or groups < 1:
                 raise ValueError("cyclic_groups must be a positive integer")

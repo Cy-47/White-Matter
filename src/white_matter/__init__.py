@@ -4,7 +4,13 @@ from importlib import import_module
 from typing import Any
 
 __version__ = "0.1.0"
-_FAMILIES = {"WhiteMatter": "white_matter", "LCKV": "lckv", "Vanilla": "vanilla", "FusedKV": "fusedkv"}
+_FAMILIES = {
+    "WhiteMatter": "white_matter",
+    "LCKV": "lckv",
+    "Vanilla": "vanilla",
+    "FusedKV": "fusedkv",
+    "FeedbackTransformer": "feedback_transformer",
+}
 __all__ = [prefix + suffix for prefix in _FAMILIES for suffix in ("Config", "PreTrainedModel", "Model", "ForCausalLM")]
 
 

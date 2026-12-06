@@ -59,7 +59,6 @@ def collect(directories):
                 "tokens_per_second": result[phase]["tokens_per_second"],
                 "peak_gib": result["memory"]["budget_accounted_bytes"] / 2**30,
                 "gpu": gpu,
-                "source_sha256": run["source"]["sha256"],
             }
     if set(cases) != {(family, phase) for family in expected_models for phase in ("prefill", "decode")}:
         raise ValueError("need all four architectures in both phases")

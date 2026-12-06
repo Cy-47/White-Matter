@@ -9,11 +9,8 @@ import numpy as np
 import torch
 
 from benchmarks._measurement import (
-    checkpoint_files,
     environment,
-    snapshot_source,
     summarize,
-    verify_sources,
     write_json,
 )
 from evals.loading import load_complete_model
@@ -50,7 +47,14 @@ def _compile_trial(model, x, positions):
                 on_pass=_observe_full_pass,
                 output_final_state=False,
             )
-        return block(x, num_passes=passes, cyclic_groups=MODES[mode], num_gradient_passes=0, on_pass=_observe_full_pass)
+        return block(
+            x,
+            num_passes=passes,
+            cyclic_groups=MODES[mode],
+            num_gradient_passes=0,
+            on_pass=_observe_full_pass,
+            observe_canonical=True,
+        )
 
     return torch.compile(
         trial,
@@ -116,8 +120,8 @@ def main():
     windows, meta = load_windows(args.windows)
     if not 1 <= args.batch_size <= len(windows):
         parser.error(f"batch size must be between 1 and {len(windows)}")
-    identity = checkpoint_files(args.model)
-    if quality["checkpoint"] != identity or quality["windows_sha256"] != meta["sha256"]:
+    checkpoint = str(Path(args.model).resolve())
+    if quality["checkpoint"] != checkpoint or quality["windows_sha256"] != meta["sha256"]:
         raise ValueError("timing inputs differ from quality inputs")
     register_models()
     model = load_complete_model(args.model, dtype=torch.float32).cuda().eval()
@@ -127,18 +131,13 @@ def main():
             module.attention_implementation = "sdpa"
     model.config._attn_implementation = "sdpa"
     ids = torch.from_numpy(windows[: args.batch_size].astype(np.int64)).cuda()
-    source = snapshot_source(args.output.parent / "sources")
     rows = measure(model, ids, selected, include_ar="ar" in modes)
-    if checkpoint_files(args.model) != identity:
-        raise RuntimeError("checkpoint changed during timing")
-    verify_sources(source)
     write_json(
         args.output,
         {
-            "source": source,
             "schedules": schedules(selected),
             "protocol": "prefill_convergence",
-            "checkpoint": identity,
+            "checkpoint": checkpoint,
             "windows_sha256": meta["sha256"],
             "sequence_length": 2048,
             "batch_size": args.batch_size,

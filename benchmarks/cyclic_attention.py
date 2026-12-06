@@ -1,7 +1,6 @@
 """Measure first-call and warm cyclic attention forward/backward latency."""
 
 import argparse
-import json
 import time
 from contextlib import nullcontext, redirect_stderr
 from pathlib import Path
@@ -15,7 +14,6 @@ from benchmarks._measurement import (
     finish_run,
     record_case,
     summarize,
-    verify_sources,
     write_json,
 )
 from benchmarks.report import summarize_run
@@ -149,12 +147,11 @@ def main() -> None:
         "cyclic-attention",
         dict(workload, compiled=True, dynamic=True, compile_options={"emulate_precision_casts": True}),
     )
-    source = json.loads((directory / "run.json").read_text())["source"]
     case = {"case_id": "0000-cyclic-attention", "workload": workload, "status": "pending"}
     path = directory / "cases" / "0000-cyclic-attention.json"
     write_json(path, case)
     with path.with_suffix(".log").open("w") as log, redirect_stderr(log):
-        record_case(path, case, lambda: benchmark(args), lambda: verify_sources(source))
+        record_case(path, case, lambda: benchmark(args))
     if case["status"] != "failed":
         finish_run(directory, [case["case_id"]])
     summarize_run(directory)

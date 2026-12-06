@@ -235,17 +235,21 @@ def test_inference_pool_stores_the_keys_consumed_by_attention():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_folded_initial_pool_preserves_independent_routes_and_gradients():
+@pytest.mark.parametrize(
+    ("dtype", "rtol", "atol"),
+    [(torch.float64, 1e-9, 1e-10), (torch.float32, 1e-5, 1e-5)],
+)
+def test_folded_initial_pool_preserves_independent_routes_and_gradients(dtype, rtol, atol):
     from white_matter.modules import KVPool
 
     torch.manual_seed(17)
-    pool = KVPool(16, 2, 8, 7, 3, router_layer_stride=3).double()
+    pool = KVPool(16, 2, 8, 7, 3, router_layer_stride=3).to(dtype)
     with torch.no_grad():
         for parameter in pool.parameters():
             parameter.add_(torch.randn_like(parameter) * 0.2)
-    states = torch.randn(2, 5, 16, dtype=torch.float64)
-    dummy = torch.randn(1, 1, 16, dtype=torch.float64)
-    rope = tuple(torch.randn(1, 6, 8, dtype=torch.float64) for _ in range(2))
+    states = torch.randn(2, 5, 16, dtype=dtype)
+    dummy = torch.randn(1, 1, 16, dtype=dtype)
+    rope = tuple(torch.randn(1, 6, 8, dtype=dtype) for _ in range(2))
 
     def run(pool, fold):
         inputs = states.clone().requires_grad_()
@@ -260,7 +264,7 @@ def test_folded_initial_pool_preserves_independent_routes_and_gradients():
         gradients = torch.autograd.grad(objective, (inputs, prefix, *pool.parameters()))
         return keys, values, gradients
 
-    torch.testing.assert_close(run(pool, True), run(copy.deepcopy(pool), False), rtol=1e-9, atol=1e-10)
+    torch.testing.assert_close(run(pool, True), run(copy.deepcopy(pool), False), rtol=rtol, atol=atol)
 
 
 def test_folded_pool_accepts_independent_router_source_views():
@@ -282,14 +286,20 @@ def test_folded_pool_accepts_independent_router_source_views():
 
 
 @pytest.mark.parametrize(
-    ("training", "grad", "opt_in", "expected_calls"),
-    [(False, False, False, 0), (False, False, True, 1), (True, False, True, 0), (False, True, True, 0)],
+    ("training", "grad", "num_passes", "num_gradient_passes", "use_kv_cache"),
+    [
+        (False, False, 1, 0, False),
+        (False, False, 1, 0, True),
+        (True, True, 1, 1, False),
+        (True, True, 2, 1, False),
+    ],
 )
-def test_cyclic_bootstrap_folding_requires_inference_opt_in(monkeypatch, training, grad, opt_in, expected_calls):
+def test_cyclic_initialization_uses_folded_projection_by_default(
+    monkeypatch, training, grad, num_passes, num_gradient_passes, use_kv_cache
+):
     from examples.feedback_block import make_block
 
     block = make_block().train(training)
-    block.kv_pool.fold_repeated_initialization = opt_in
     calls = []
     original = block.kv_pool.project_repeated_sequence
 
@@ -299,9 +309,56 @@ def test_cyclic_bootstrap_folding_requires_inference_opt_in(monkeypatch, trainin
 
     monkeypatch.setattr(block.kv_pool, "project_repeated_sequence", record)
     x = torch.randn(2, 16, 32, requires_grad=grad)
+    kv_cache = None
+    if use_kv_cache:
+        offset = int(block.use_dummy_token)
+        shape = (2, block.num_kv_channels, block.kv_pool.num_key_value_heads, 16 + offset, block.kv_pool.head_dim)
+        kv_cache = (torch.empty(shape), torch.empty(shape))
     with torch.set_grad_enabled(grad):
-        output, _ = block(x, cyclic_groups=4, num_passes=1, num_gradient_passes=int(grad))
+        output, _ = block(
+            x,
+            cyclic_groups=4,
+            num_passes=num_passes,
+            num_gradient_passes=num_gradient_passes,
+            kv_cache=kv_cache,
+        )
         if grad:
             output.square().mean().backward()
             assert x.grad is not None
-    assert len(calls) == expected_calls
+            assert all(parameter.grad is not None for parameter in block.kv_pool.parameters())
+    assert len(calls) == 1
+
+
+def test_fixed_source_mixer_slicing_matches_full_source_gradients():
+    from white_matter.modules import KVPool
+    from white_matter.modules.routing import FixedSourceMixer
+
+    torch.manual_seed(31)
+    pool = KVPool(16, 2, 8, 4, 1, mixer=FixedSourceMixer(4)).double().train()
+    with torch.no_grad():
+        for parameter in pool.parameters():
+            parameter.add_(torch.randn_like(parameter) * 0.2)
+    reference = copy.deepcopy(pool)
+
+    class _FullSourceMixer(FixedSourceMixer):
+        pass
+
+    reference.mixer = _FullSourceMixer(4).double()
+    stacked = torch.randn(2, 5, 4, 16, dtype=torch.float64)
+    rope = tuple(torch.randn(1, 5, 8, dtype=torch.float64) for _ in range(2))
+
+    def run(module):
+        x = stacked.clone().requires_grad_()
+        keys, values = module.project_sequence(x, rope)
+        objective = keys.square().mean() + values.square().mean()
+        grads = torch.autograd.grad(objective, (x, *module.parameters()), allow_unused=True)
+        return keys, values, grads
+
+    actual_k, actual_v, actual_grads = run(pool)
+    expected_k, expected_v, expected_grads = run(reference)
+    torch.testing.assert_close(actual_k, expected_k, rtol=0, atol=0)
+    torch.testing.assert_close(actual_v, expected_v, rtol=0, atol=0)
+    for actual_g, expected_g in zip(actual_grads, expected_grads, strict=True):
+        assert actual_g is not None
+        assert expected_g is not None
+        torch.testing.assert_close(actual_g, expected_g, rtol=1e-12, atol=1e-12)

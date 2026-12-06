@@ -9,7 +9,6 @@ from training.checkpoint import (
     load_training_checkpoint,
     restore_rng_states,
     save_training_checkpoint,
-    validate_resume_training_identity,
 )
 from training.data import _resume_sequential_loader
 from training.forward import TrainingForward
@@ -71,21 +70,11 @@ def test_resume_reproduces_next_update_and_all_rng_streams(tmp_path):
         rolling={},
         cfg_name="test",
         seed=81,
-        training_config_sha256="config",
-        training_source_sha256="source",
     )
     draws = (rng.random(), np.random.random(), random.random())  # noqa: NPY002 - test global RNG resume.
     expected_loss = step(model, opts)
     checkpoint = load_training_checkpoint(path)
     assert checkpoint["step"] == 1
-    validate_resume_training_identity(checkpoint, current_config_sha256="config", current_source_sha256="source")
-    for key in ("config", "source"):
-        with pytest.raises(ValueError, match=f"{key} mismatch"):
-            validate_resume_training_identity(
-                checkpoint,
-                current_config_sha256="changed" if key == "config" else "config",
-                current_source_sha256="changed" if key == "source" else "source",
-            )
     restored = WhiteMatterForCausalLM(cfg).train()
     restored.load_state_dict(checkpoint["model"], strict=True)
     restored_opts = optimizers(restored)
@@ -113,28 +102,3 @@ def test_resume_rejects_unsupported_checkpoint_format(tmp_path, declared_format)
     torch.save({"model_checkpoint_format": declared_format}, path)
     with pytest.raises(ValueError, match="unsupported model_checkpoint_format"):
         load_training_checkpoint(path)
-
-
-def test_source_identity_covers_both_library_and_runner(tmp_path, monkeypatch):
-    import white_matter
-    from training import checkpoint as provenance
-
-    library = tmp_path / "white_matter"
-    runner = tmp_path / "training"
-    for owner in (library, runner):
-        owner.mkdir()
-        (owner / "__init__.py").write_text("")
-        (owner / "implementation.py").write_text("value = 1\n")
-    monkeypatch.setattr(white_matter, "__file__", str(library / "__init__.py"))
-    monkeypatch.setattr(provenance, "__file__", str(runner / "provenance.py"))
-    original = provenance.training_source_sha256()
-    checkpoint = {"training_config_sha256": "config", "training_source_sha256": original}
-    for owner in (library, runner):
-        path = owner / "implementation.py"
-        path.write_text("value = 2\n")
-        changed = provenance.training_source_sha256()
-        assert changed != original
-        with pytest.raises(ValueError, match="source mismatch"):
-            validate_resume_training_identity(checkpoint, current_config_sha256="config", current_source_sha256=changed)
-        path.write_text("value = 1\n")
-        assert provenance.training_source_sha256() == original

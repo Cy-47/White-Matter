@@ -86,9 +86,8 @@ matched-batch comparison. Each prefill/decode invocation searches independently.
 
 ```text
 outputs/                         # Default, relative to working directory; gitignored
-  sources/<sha256>/               # Shared source archives, including training code
   <timestamp>-training/          # Or generation, cyclic-attention, or *-profile
-    run.json                     # Inputs, source identity, execution settings
+    run.json                     # Inputs and execution settings
     recipes/                     # Exact recipe copies, when used
     cases/*.json                 # Results and raw timings
     cases/*.log                  # Worker logs
@@ -99,7 +98,7 @@ outputs/                         # Default, relative to working directory; gitig
 ```
 
 Override the root with `--output`. A failed worker preserves its log and stops the sweep;
-OOM is a recorded capacity result. Source/input changes invalidate results even after OOM.
+OOM is a recorded capacity result.
 
 ```bash
 python -m benchmarks.report outputs/<run-id> --csv outputs/table.csv

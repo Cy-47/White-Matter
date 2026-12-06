@@ -68,10 +68,12 @@ def test_global_batch_size_keeps_its_effective_batch_meaning():
     assert per_rank_batch_size(recipe, 8) * 8 * recipe.gradient_accumulation_steps == recipe.global_batch_size
 
 
-def test_optimization_options_are_validated_and_fingerprinted():
+def test_optimization_options_are_validated():
     recipe = load_recipe(PAPER_RECIPES / "white_matter_k8.yaml")
-    assert replace(recipe, loss_backend="cce").sha256 != recipe.sha256
-    assert replace(recipe, optimizer=replace(recipe.optimizer, distributed_muon=True)).sha256 != recipe.sha256
+    assert replace(recipe, loss_backend="cce").loss_backend == "cce"
+    assert (
+        replace(recipe, optimizer=replace(recipe.optimizer, distributed_muon=True)).optimizer.distributed_muon is True
+    )
     with pytest.raises(ValueError, match="loss_backend"):
         replace(recipe, loss_backend="unknown")
     with pytest.raises(ValueError, match="autoregressive"):

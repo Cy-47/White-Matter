@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 
-# Metadata fingerprints for the archived paper cache.
-_PAPER_METADATA_SHA256 = {
-    "cache_meta.json": "bc97ff095a4df6d2d9f11e6e3ed0e8f9f33d7f7d6c25b927ed34a091a1ce8e36",
-    "tokenize_meta.json": "e8f77b1d39d60a107a8d3337fc2b7ede447f3078bb46dbef9bc56c8acd0bd936",
-}
 PAPER_SEQUENCE_LENGTH = 2048
 PAPER_TEST_SEQUENCES = 5000
 PAPER_TEST_TARGETS = PAPER_TEST_SEQUENCES * (PAPER_SEQUENCE_LENGTH - 1)
@@ -101,15 +95,9 @@ def validate_paper_cache(cache_dir: str | Path, *, allow_source_order: bool = Fa
                 raise ValueError("rebuilt paper cache requires the fixed eight-partition row order")
         elif build.get("num_workers") != 8 or build.get("per_worker_target") != targets:
             raise ValueError("rebuilt paper cache requires the eight-worker row order")
-    else:
-        for name, expected_hash in _PAPER_METADATA_SHA256.items():
-            path = cache_dir / name
-            actual = hashlib.sha256(path.read_bytes()).hexdigest()
-            if actual != expected_hash:
-                raise ValueError(f"{path} differs from the archived paper cache metadata")
     splits = meta["splits"]
     expected_splits = {"n_train": 9_765_625, "n_val": 2_000, "n_test": PAPER_TEST_SEQUENCES}
-    if any(int(splits[key]) != value for key, value in expected_splits.items()):
+    if any(splits.get(key) != value for key, value in expected_splits.items()):
         raise ValueError("cache split sizes differ from paper Figure 7b")
     tokenized = np.load(cache_dir / "tokenized.npy", mmap_mode="r")
     if tokenized.shape != (9_772_625, PAPER_SEQUENCE_LENGTH):

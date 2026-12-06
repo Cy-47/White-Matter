@@ -9,7 +9,6 @@ from transformers import AutoConfig, AutoModelForCausalLM
 from studies.protocol import PAPER_TEST_TARGETS, validate_paper_cache
 from studies.shared_mixture.evaluate_heldout import evaluate_three_pass, validate_checkpoint
 from studies.shared_mixture.model import SharedMixtureConfig, SharedMixtureKVPool, register_model
-from training.checkpoint import training_source_sha256
 from training.optim import partition_optimizer_parameters
 from training.recipes import load_recipe
 from white_matter.modules import RotaryEmbedding
@@ -106,7 +105,6 @@ def test_study_recipe_is_trainable_and_matched_to_control():
     assert shared.gradient_accumulation_steps == control.gradient_accumulation_steps == 1
     assert (shared.model.num_passes, shared.model.cyclic_groups, shared.model.router_layer_stride) == (3, 8, 2)
     assert (control.model.num_passes, control.model.cyclic_groups, control.model.router_layer_stride) == (3, 8, 2)
-    assert training_source_sha256(model_config=shared.model) != training_source_sha256(model_config=control.model)
 
 
 def test_paper_shape_parameter_counts():

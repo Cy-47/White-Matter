@@ -1,4 +1,6 @@
+import hashlib
 import json
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -65,3 +67,30 @@ def test_train_accepts_tokenizer_dir_and_saves_loadable_tokenizer(tmp_path):
     assert loaded.eos_token_id == 0
     assert loaded.eos_token == train_tokenizer.EOS
     assert len(loaded.get_vocab()) == 264
+
+
+def test_train_rejects_mismatched_tokenizer_sha256_with_same_eos(tmp_path, monkeypatch):
+    tokenizers = pytest.importorskip("tokenizers")
+    monkeypatch.setitem(sys.modules, "gigatoken", SimpleNamespace())
+
+    def make_tokenizer(name: str, vocab: dict[str, int]):
+        raw = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
+        tok_dir = tmp_path / name
+        tok_dir.mkdir()
+        raw.save(str(tok_dir / "tokenizer.json"))
+        return tok_dir
+
+    tok_a = make_tokenizer("tok_a", {train_tokenizer.EOS: 0, "<unk>": 1, "a": 2})
+    tok_b = make_tokenizer("tok_b", {train_tokenizer.EOS: 0, "<unk>": 1, "b": 2})
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    np.save(cache_dir / "tokenized.npy", np.zeros((2, 4), dtype=np.uint16))
+    sha_a = hashlib.sha256((tok_a / "tokenizer.json").read_bytes()).hexdigest()
+    (cache_dir / "cache_meta.json").write_text(
+        json.dumps({"eos_id": 0, "tokenizer": {"tokenizer_sha256": sha_a}, "splits": {"n_train": 2}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        train_tokenizer.train(cache_dir, tok_b, tmp_path / "out", vocab_size=260, windows=1, rows_per_window=1)

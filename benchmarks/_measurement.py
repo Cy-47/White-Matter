@@ -1,12 +1,10 @@
-"""Shared benchmark records, source identity and bounded GPU memory sampling."""
+"""Shared benchmark records and bounded GPU memory sampling."""
 
 import hashlib
 import importlib.metadata
 import json
-import shutil
 import socket
 import statistics
-import tempfile
 import threading
 from collections.abc import Callable
 from contextlib import suppress
@@ -25,61 +23,6 @@ def write_json(path: Path, value: dict) -> None:
 def digest(path: Path) -> str:
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def source_files() -> dict[str, Path]:
-    import white_matter
-
-    root = Path(__file__).resolve().parents[1]
-    package = Path(white_matter.__file__).resolve().parent
-    return {
-        **{f"src/white_matter/{p.relative_to(package)}": p for p in sorted(package.rglob("*.py"))},
-        **{f"benchmarks/{p.name}": p for p in sorted((root / "benchmarks").glob("*.py"))},
-        **{
-            str(p.relative_to(root)): p
-            for directory in ("training", "evals", "studies")
-            for p in sorted((root / directory).rglob("*.py"))
-        },
-        "pyproject.toml": root / "pyproject.toml",
-    }
-
-
-def snapshot_source(directory: Path) -> dict:
-    files = source_files()
-    hashes = {name: digest(path) for name, path in files.items()}
-    identity = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
-    archive = directory / identity
-    for name, path in files.items():
-        target = archive / name
-        if not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=target.parent) as staging:
-                complete = Path(staging) / target.name
-                shutil.copyfile(path, complete)
-                # Publish once: replacing another writer's inode can invalidate
-                # concurrent readers on shared filesystems.
-                with suppress(FileExistsError):
-                    target.hardlink_to(complete)
-        if digest(target) != hashes[name]:
-            raise RuntimeError(f"source changed while taking snapshot: {name}")
-    return {"sha256": identity, "files": hashes, "archive": str(archive.resolve())}
-
-
-def verify_sources(expected: dict) -> None:
-    actual = {name: digest(path) for name, path in source_files().items()}
-    if actual != expected["files"]:
-        raise RuntimeError("benchmark/library source changed since run creation")
-
-
-def checkpoint_files(model: str) -> dict[str, str]:
-    path = Path(model)
-    files = [path / "config.json", *sorted(path.glob("*.safetensors"))]
-    index = path / "model.safetensors.index.json"
-    if index.exists():
-        files.append(index)
-    if not files[0].is_file() or not any(p.suffix == ".safetensors" for p in files):
-        raise ValueError(f"{model} must be a local HF export with safetensors")
-    return {p.name: digest(p) for p in files}
 
 
 def summarize(samples: list[float], tokens: int = 0) -> dict:
@@ -167,13 +110,12 @@ class MemoryMonitor:
             self._sample(baseline=True)  # No background writer remains at this boundary.
 
 
-def create_run(output: Path, kind: str, protocol: dict, checkpoints: dict | None = None) -> Path:
+def create_run(output: Path, kind: str, protocol: dict) -> Path:
     from datetime import datetime
 
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ") + "-" + kind
     directory = output.resolve() / run_id
     directory.mkdir(parents=True, exist_ok=False)
-    source = snapshot_source(output.resolve() / "sources")
     write_json(
         directory / "run.json",
         {
@@ -182,8 +124,6 @@ def create_run(output: Path, kind: str, protocol: dict, checkpoints: dict | None
             "kind": kind,
             "completed_cases": None,
             "protocol": protocol,
-            "source": source,
-            "checkpoints": checkpoints or {},
         },
     )
     return directory
@@ -200,25 +140,22 @@ def fits_memory(case: dict, limit: float) -> bool:
     return case["status"] == "ok" and case["result"]["memory"]["budget_accounted_bytes"] <= limit
 
 
-def record_case(path: Path, case: dict, measure: Callable[[], dict], verify: Callable[[], None]) -> None:
-    """Persist outcomes; verify identity after OOM as well as successful measurements."""
+def record_case(path: Path, case: dict, measure: Callable[[], dict]) -> None:
+    """Persist outcomes, recording OOM separately from unexpected failures."""
     import traceback
 
     import torch
     from torch._dynamo.exc import BackendCompilerFailed
 
     try:
-        verify()
-        try:
-            result = measure()
-            case.update(status="profiled" if case["workload"].get("profile") else "ok", result=result)
-        except (torch.OutOfMemoryError, BackendCompilerFailed) as error:
-            if isinstance(error, BackendCompilerFailed) and not isinstance(
-                error.inner_exception, torch.OutOfMemoryError
-            ):
-                raise
+        result = measure()
+        case.update(status="profiled" if case["workload"].get("profile") else "ok", result=result)
+    except (torch.OutOfMemoryError, BackendCompilerFailed) as error:
+        if isinstance(error, BackendCompilerFailed) and not isinstance(error.inner_exception, torch.OutOfMemoryError):
+            case.update(status="failed", error=str(error))
+            traceback.print_exc()
+        else:
             case.update(status="cuda_oom", error=str(error))
-        verify()
     except Exception as error:
         case.update(status="failed", error=str(error))
         traceback.print_exc()

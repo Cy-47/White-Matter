@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from benchmarks._measurement import checkpoint_files, digest, source_files, write_json
+from benchmarks._measurement import write_json
 from evals.execution import execution
 from evals.pass_curve import evaluate_curve
 from studies.protocol import (
@@ -106,9 +106,8 @@ def _run(args, parser):
         native = read_curve(native_path, seed, arm, "native")
         target_ce = min(math.log(ppl) for ppl in native.values())
     binding = {
-        "checkpoint": checkpoint_files(args.model),
-        "cache_metadata": digest(args.data_dir / "cache_meta.json"),
-        "source": {name: digest(path) for name, path in source_files().items()},
+        "model": str(Path(args.model).resolve()),
+        "data_dir": str(args.data_dir.resolve()),
         "mode": args.mode,
         "first_pass": args.first_pass,
         "last_pass": args.last_pass,
@@ -117,11 +116,11 @@ def _run(args, parser):
         "early_stop": args.early_stop,
         "min_passes": model.config.num_passes,
         "target_ce": target_ce,
-        "native_result": digest(native_path) if target_ce is not None else None,
+        "native_result": str(native_path.resolve()) if target_ce is not None else None,
     }
     if target_ce is not None:
         native_binding = json.loads(native_path.read_text()).get("binding", {})
-        for key in ("checkpoint", "cache_metadata"):
+        for key in ("model", "data_dir"):
             if key in native_binding and native_binding[key] != binding[key]:
                 raise ValueError(f"native reference {key} differs from this evaluation")
     progress_path = args.output.with_suffix(".progress.json")
@@ -129,7 +128,7 @@ def _run(args, parser):
     if progress_path.exists():
         progress = json.loads(progress_path.read_text())
         if progress["binding"] != binding:
-            raise ValueError(f"checkpoint, data, settings, or source differs from {progress_path}")
+            raise ValueError(f"model, data, or settings differ from {progress_path}")
         state = progress["state"]
     interrupted = False
 
@@ -164,13 +163,6 @@ def _run(args, parser):
         signal.signal(signal.SIGUSR1, previous_handler)
     if any(row["n_tok"] != PAPER_TEST_TARGETS for row in rows):
         raise RuntimeError(f"every endpoint must cover {PAPER_TEST_TARGETS} prediction targets")
-    if (
-        checkpoint_files(args.model) != binding["checkpoint"]
-        or {name: digest(path) for name, path in source_files().items()} != binding["source"]
-        or digest(args.data_dir / "cache_meta.json") != binding["cache_metadata"]
-        or (target_ce is not None and digest(native_path) != binding["native_result"])
-    ):
-        raise RuntimeError("checkpoint, data metadata, or source changed during evaluation")
     for row in rows:
         print(json.dumps({"arm": arm, "mode": args.mode, **row}), flush=True)
     result = {

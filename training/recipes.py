@@ -6,16 +6,15 @@ Only logging and checkpoint cadence may be overridden from the command line.
 
 from __future__ import annotations
 
-import hashlib
 import inspect
-import json
-from dataclasses import MISSING, asdict, dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Any
 
 import yaml
 from transformers import AutoConfig, PretrainedConfig
 
+from training.schedules import PassChoice, PassMixture
 from white_matter.models import register_models
 
 register_models()
@@ -101,6 +100,7 @@ class TrainingRecipe:
     gradient_passes: int | None = None
     loss_backend: str = "torch"
     ar_cuda_graph: bool = False
+    pass_mixture: PassMixture | None = None
 
     def __post_init__(self) -> None:
         if self.loss_backend not in {"torch", "cce"}:
@@ -128,7 +128,16 @@ class TrainingRecipe:
         # WhiteMatter's exact-AR control retains its nominal pass metadata,
         # even though the trainer executes its single exact token sweep.
         iterative = hasattr(self.model, "num_passes")
-        if iterative:
+        if self.pass_mixture is not None:
+            if not isinstance(self.pass_mixture, PassMixture):
+                raise ValueError("pass_mixture must be a PassMixture")
+            if self.model.execution_mode not in {"cyclic", "jacobi"}:
+                raise ValueError("pass_mixture requires cyclic or jacobi execution")
+            if self.no_gradient_passes is not None or self.gradient_passes is not None:
+                raise ValueError("pass_mixture and fixed pass counts are mutually exclusive")
+            if self.model.num_passes != max(c.num_passes for c in self.pass_mixture.choices):
+                raise ValueError("mixture model.num_passes must equal the maximum component pass count")
+        elif iterative:
             if type(self.no_gradient_passes) is not int or self.no_gradient_passes < 0:
                 raise ValueError("iterative models require non-negative no_gradient_passes")
             if type(self.gradient_passes) is not int or self.gradient_passes <= 0:
@@ -137,13 +146,6 @@ class TrainingRecipe:
                 raise ValueError("no_gradient_passes + gradient_passes must equal model.num_passes")
         elif self.no_gradient_passes is not None or self.gradient_passes is not None:
             raise ValueError("single-pass models must not define iterative pass counts")
-
-    @property
-    def sha256(self) -> str:
-        payload = asdict(self)
-        payload["model"] = {name: getattr(self.model, name) for name in model_recipe_keys(type(self.model))}
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return hashlib.sha256(encoded).hexdigest()
 
 
 def _strict_dataclass(cls, raw: Any, *, where: str):
@@ -171,6 +173,19 @@ def load_recipe(path: str | Path) -> TrainingRecipe:
     if unknown:
         raise ValueError(f"unknown recipe keys: {sorted(unknown)}")
 
+    mixture_raw = raw.get("pass_mixture")
+    if mixture_raw is not None:
+        if not isinstance(mixture_raw, dict):
+            raise ValueError("pass_mixture must be a mapping")
+        mixture_raw = dict(mixture_raw)
+        choices = mixture_raw.pop("choices", None)
+        if not isinstance(choices, list):
+            raise ValueError("pass_mixture.choices must be a list")
+        raw["pass_mixture"] = _strict_dataclass(
+            PassMixture,
+            {**mixture_raw, "choices": tuple(_strict_dataclass(PassChoice, c, where="pass choice") for c in choices)},
+            where="pass_mixture",
+        )
     model_raw = raw.pop("model", None)
     data_raw = raw.pop("data", None)
     optimizer_raw = raw.pop("optimizer", None)

@@ -204,20 +204,12 @@ def test_decode_preparation_copies_real_prefix_into_independent_rows(family, dev
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_oom_cannot_establish_capacity_when_source_changes(tmp_path, monkeypatch, wrapped):
+def test_worker_records_oom_for_direct_and_compiled_errors(tmp_path, monkeypatch, wrapped):
     path = tmp_path / "cases" / "case.json"
     path.parent.mkdir()
     path.write_text(
         json.dumps({"case_id": "case", "status": "pending", "workload": {"model": "model", "profile": None}})
     )
-    (tmp_path / "run.json").write_text(json.dumps({"source": {}, "checkpoints": {"model": {}}}))
-    calls = 0
-
-    def verify(_):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("source changed")
 
     def oom(_):
         error = torch.OutOfMemoryError("capacity")
@@ -227,15 +219,11 @@ def test_oom_cannot_establish_capacity_when_source_changes(tmp_path, monkeypatch
             raise BackendCompilerFailed(lambda: None, error, None)
         raise error
 
-    monkeypatch.setattr(_runner, "verify_sources", verify)
-    monkeypatch.setattr(_runner, "input_files", lambda _: {})
     monkeypatch.setattr(generation, "benchmark", oom)
-    with pytest.raises(SystemExit):
-        _runner.run_worker(path, generation.benchmark)
+    _runner.run_worker(path, generation.benchmark)
     case = json.loads(path.read_text())
-    assert calls == 2
-    assert case["status"] == "failed"
-    assert "source changed" in case["error"]
+    assert case["status"] == "cuda_oom"
+    assert "capacity" in case["error"]
 
 
 @pytest.mark.parametrize(("flags", "enabled"), [([], True), (["--cuda-graph"], True), (["--no-cuda-graph"], False)])
@@ -249,7 +237,7 @@ def test_sdpa_graph_capture_default_and_override(monkeypatch, flags, enabled):
     assert calls[0].cuda_graph is enabled
 
 
-def test_eager_worker_disables_internal_compilation(tmp_path, monkeypatch):
+def test_eager_worker_disables_internal_compilation(tmp_path):
     path = tmp_path / "cases" / "case.json"
     path.parent.mkdir()
     path.write_text(
@@ -257,9 +245,6 @@ def test_eager_worker_disables_internal_compilation(tmp_path, monkeypatch):
             {"case_id": "case", "status": "pending", "workload": {"model": "model", "compiled": False, "profile": None}}
         )
     )
-    (tmp_path / "run.json").write_text(json.dumps({"source": {}, "checkpoints": {"model": {}}}))
-    monkeypatch.setattr(_runner, "verify_sources", lambda _: None)
-    monkeypatch.setattr(_runner, "input_files", lambda _: {})
 
     @torch.compile(backend=lambda *_: pytest.fail("eager worker invoked the compiler"))
     def internal(x):

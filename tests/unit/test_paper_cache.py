@@ -63,9 +63,9 @@ def test_public_cache_rejects_different_worker_order(tmp_path):
         validate_paper_cache(tmp_path)
 
 
-def test_archive_hash_check_remains_strict(tmp_path):
+def test_cache_rejects_mismatched_splits(tmp_path):
     (tmp_path / "cache_meta.json").write_text(json.dumps({"splits": {}}))
-    with pytest.raises(ValueError, match="archived"):
+    with pytest.raises(ValueError, match="split sizes"):
         validate_paper_cache(tmp_path)
 
 

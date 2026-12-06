@@ -34,12 +34,7 @@ class KVMixer(Protocol):
 
 
 class KVPool(nn.Module):
-    """Shared rank-k K/V channels with the routing used by all paper recipes.
-
-    Set `fold_repeated_initialization` before compiling to opt into the
-    folded bootstrap for cyclic inference. The fold reassociates BF16
-    operations, so validate it on the checkpoint and prompts you serve.
-    """
+    """Shared rank-k K/V channels with the routing used by all paper recipes."""
 
     def __init__(
         self,
@@ -66,7 +61,6 @@ class KVPool(nn.Module):
         self.num_key_value_heads = num_key_value_heads
         self.mix_norm_eps = 1.0e-4
         self.rms_norm_eps = float(rms_norm_eps)
-        self.fold_repeated_initialization = False
 
         self.mixer = (
             mixer
@@ -115,19 +109,11 @@ class KVPool(nn.Module):
                 return mixer
         return None
 
-    def _folds_initialization(self) -> bool:
-        return (
-            self.fold_repeated_initialization
-            and not self.training
-            and not torch.is_grad_enabled()
-            and self._shared_context_mixer() is not None
-        )
-
     def _project(self, stacked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if stacked.ndim == 3:
             return self._project_repeated(stacked, cast(_RoutedMixer, self.mixer))
         # Mix (B,T,L,D) source-layer inputs into (B,T,k,D) channels before projection.
-        fixed_source = not self.training and not torch.is_grad_enabled() and type(self.mixer) is FixedSourceMixer
+        fixed_source = type(self.mixer) is FixedSourceMixer
         if fixed_source:
             # LCKV's other source coefficients are exactly zero. Slice before
             # normalization and K/V premixing to avoid L full-size temporaries.
@@ -205,7 +191,13 @@ class KVPool(nn.Module):
         # source blocks before applying the weight to the shared context.
         router_weight = torch.stack((k_router.linear.weight, v_router.linear.weight))
         router_weight = router_weight.view(2, channels * layers, k_router.num_sources, width)
-        router_weight = (router_weight * gains[:, None, source]).sum(dim=2).flatten(0, 1)
+        sum_dtype = torch.float32 if embeddings.dtype in (torch.float16, torch.bfloat16) else embeddings.dtype
+        router_weight = (
+            (router_weight.to(sum_dtype) * gains[:, None, source].to(sum_dtype))
+            .sum(dim=2)
+            .to(embeddings.dtype)
+            .flatten(0, 1)
+        )
         bias = torch.cat((k_router.linear.bias, v_router.linear.bias))
         scores = F.linear(normed.reshape(rows, width), router_weight, bias)
         scores = scores.view(rows, 2, channels, layers).transpose(0, 1)

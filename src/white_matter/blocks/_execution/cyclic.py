@@ -137,6 +137,7 @@ def forward_cyclic(
     kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
     on_pass: Callable[[int, torch.Tensor], None] | None = None,
     observe_passes: Sequence[int] | None = None,
+    observe_canonical: bool = False,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
     """Run cyclic passes over strided token groups, refreshing KV after each group.
 
@@ -145,7 +146,11 @@ def forward_cyclic(
     pool parameters still receive gradients. Document metadata is explicit and
     RoPE resets per document. Padding is stably moved to the end and restored
     before returning. Short sequences are padded to fill the cyclic groups.
+    Canonical observation executes and reports one full sweep per observed
+    pass. The default reports terminal branches without changing prefix KV.
     """
+    if type(observe_canonical) is not bool or (observe_canonical and on_pass is None):
+        raise ValueError("observe_canonical requires a boolean and a callback")
     if on_pass is not None and (torch.is_grad_enabled() or attention_mask is not None):
         raise ValueError("pass observation requires unpadded inference")
     n_iter, num_gradient_passes = resolve_passes(self.num_passes, num_passes, num_gradient_passes)
@@ -208,8 +213,6 @@ def forward_cyclic(
     q_pos_emb, k_pos_emb = self._prepare_rope(x, document_ids)
     # The explicit batched input preserves backward numerics across the compiled pass boundary.
     dummy_token = None if self.dummy_token is None else self.dummy_token.view(1, 1, -1).expand(x.shape[0], 1, -1)
-    layers = self.kv_pool.num_layers
-    fold_initialization = self.kv_pool._folds_initialization()
     pass_inputs = _prepare_cyclic_groups(self, T, cyclic_groups, q_pos_emb, k_pos_emb, x.device)
     metadata = None
     if document_ids is not None:
@@ -232,25 +235,14 @@ def forward_cyclic(
                     stop = min(start + 64, T + offset)
                     slots = torch.arange(start, stop, device=x.device)
                     rope = tuple(t[:, start:stop] for t in k_pos_emb)
-                    embeddings = initial[:, start:stop]
-                    if fold_initialization:
-                        keys, values = self.kv_pool.project_repeated_sequence(embeddings, (rope[0], rope[1]))
-                        K.index_copy_(3, slots, keys)
-                        V.index_copy_(3, slots, values)
-                    else:
-                        _write_pool(self, [embeddings] * layers, K, V, slots, (rope[0], rope[1]))
+                    keys, values = self.kv_pool.project_repeated_sequence(initial[:, start:stop], (rope[0], rope[1]))
+                    K.index_copy_(3, slots, keys)
+                    V.index_copy_(3, slots, values)
                 del initial
-            elif detached and fold_initialization:
+            elif detached or not n_passes_no_grad:
                 K, V = self.kv_pool.project_repeated_sequence(x, k_pos_emb, dummy_token=dummy_token)
-            elif detached:
-                source = x.unsqueeze(2).expand(-1, -1, layers, -1)
-                K, V = self.kv_pool.project_sequence(source, k_pos_emb, dummy_token=dummy_token)
-                del source
             else:
                 # Re-project detached layer inputs to reconnect pool parameters.
-                # Keep the differentiated path's contiguous projection layout.
-                if not n_passes_no_grad:
-                    layer_hidden_states = x.unsqueeze(1).expand(-1, layers, -1, -1).contiguous()
                 assert layer_hidden_states is not None
                 K, V = self.kv_pool.project_sequence(
                     layer_hidden_states.transpose(1, 2).contiguous(), k_pos_emb, dummy_token=dummy_token
@@ -269,10 +261,11 @@ def forward_cyclic(
                     "return_hidden_states": detached and last and num_gradient_passes > 0,
                     "consume_state": detached,
                     "pool_chunk_size": 64 if kv_cache is not None else 0,
-                    "return_output": last and (not detached or not num_gradient_passes),
+                    "return_output": (observe_canonical and observe)
+                    or (last and (not detached or not num_gradient_passes)),
                     "output_final_state": output_final_state and last and (not detached or not num_gradient_passes),
                 }
-                if observe and not last:
+                if observe and not last and not observe_canonical:
                     # Terminal-output compilation can round KV updates differently.
                     # Observe a terminal branch while preserving the canonical prefix.
                     observation_options = pass_options.copy()
@@ -290,7 +283,7 @@ def forward_cyclic(
                     on_pass(p + 1, observed[:, :length])
                     del observed
                 h, K, V, layer_hidden_states = execute_pass(x, K, V, dummy_token, *pass_inputs, **pass_options)
-                if observe and last:
+                if observe and (last or observe_canonical):
                     assert h is not None
                     assert on_pass is not None
                     on_pass(p + 1, h[:, :length])
@@ -341,12 +334,7 @@ def run_pass(
         raise ValueError("cyclic state requires matching five-dimensional K/V tensors")
     # Compact states are channel-major without the final unconsumed key;
     # direct callers may still supply the public T+1 layout.
-    compact_fixed = channel_major or (
-        self.use_dummy_token
-        and 1 < self.num_kv_channels < self.num_layers
-        and K_initial.shape[-2] == T
-        and not pool_chunk_size
-    )
+    compact_fixed = channel_major
     inplace = not torch.is_grad_enabled()
     K = K_initial.clone() if inplace and not consume_state else K_initial
     V = V_initial.clone() if inplace and not consume_state else V_initial
@@ -362,8 +350,8 @@ def run_pass(
         key_updates: list[torch.Tensor] = []
         value_updates: list[torch.Tensor] = []
         terminal_group = (T - 1) % len(query_groups)
-        for offset, positions in enumerate(query_groups):
-            terminal = self.use_dummy_token and offset == terminal_group
+        for group_index, positions in enumerate(query_groups):
+            terminal = self.use_dummy_token and group_index == terminal_group
             hidden, keys, values = checkpoint_pointwise(
                 _training_group,
                 self,
@@ -375,17 +363,17 @@ def run_pass(
                 tuple(value_updates),
                 dummy_token,
                 positions,
-                query_group_rope[offset],
-                key_group_rope[offset],
-                None if metadata is None else metadata[offset],
+                query_group_rope[group_index],
+                key_group_rope[group_index],
+                None if metadata is None else metadata[group_index],
                 len(query_groups),
-                offset,
+                group_index,
                 return_output,
                 terminal,
             )
             if return_output:
                 outputs.append(hidden)
-            slots = positions + int(self.use_dummy_token)
+            slots = positions + offset
             update_positions.append(slots[:-1] if terminal else slots)
             key_updates.append(keys)
             value_updates.append(values)

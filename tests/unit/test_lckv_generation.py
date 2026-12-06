@@ -109,6 +109,48 @@ def test_lckv_dynamic_cache_respects_document_boundaries():
 
 
 @torch.no_grad()
+def test_lckv_cached_jacobi_prefill_ignores_left_padding():
+    register_models()
+    torch.manual_seed(79)
+    config = AutoConfig.for_model(
+        "lckv",
+        vocab_size=67,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=5,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        max_position_embeddings=64,
+        num_pre_layers=1,
+        num_post_layers=1,
+        num_passes=8,
+        prefill_mode="jacobi",
+        eos_token_id=66,
+        pad_token_id=0,
+        document_separator_token_id=None,
+        residual_dtype="fp32",
+    )
+    config._attn_implementation = "sdpa"
+    model = AutoModelForCausalLM.from_config(config).eval()
+    padded_ids = torch.tensor([[0, 0, 2, 3, 4], [5, 6, 7, 8, 9]])
+    padded_mask = torch.tensor([[0, 0, 1, 1, 1], [1, 1, 1, 1, 1]])
+    next_ids = torch.tensor([[10], [11]])
+    next_mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1]])
+
+    padded_cache = model.allocate_inference_cache()
+    prefill = model(padded_ids, attention_mask=padded_mask, past_key_values=padded_cache, use_cache=True).logits
+    decode = model(next_ids, attention_mask=next_mask, past_key_values=padded_cache, use_cache=True).logits
+
+    single_cache = model.allocate_inference_cache()
+    expected_prefill = model(torch.tensor([[2, 3, 4]]), past_key_values=single_cache, use_cache=True).logits
+    expected_decode = model(torch.tensor([[10]]), past_key_values=single_cache, use_cache=True).logits
+
+    torch.testing.assert_close(prefill[0:1, 2:], expected_prefill, rtol=2e-5, atol=3e-6)
+    torch.testing.assert_close(decode[0:1], expected_decode, rtol=2e-5, atol=3e-6)
+
+
+@torch.no_grad()
 def test_fixed_source_prefill_matches_full_stack_reference():
     register_models()
     torch.manual_seed(83)

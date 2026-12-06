@@ -51,8 +51,8 @@ class FeedbackTransformerDecoder(DecoderPreTrainedModel):
     ) -> torch.Tensor:
         if num_passes not in {None, 1} or num_gradient_passes not in {None, 1}:
             raise ValueError("Feedback Transformer uses one exact autoregressive sweep")
-        if checkpoint_chunk_size:
-            raise ValueError("Feedback Transformer checkpointing is not implemented")
+        if checkpoint_chunk_size < 0:
+            raise ValueError("checkpoint_chunk_size must be non-negative")
         if attention_mask is not None and not bool(attention_mask.all()):
             raise NotImplementedError("Feedback Transformer currently requires unpadded inputs")
         if past_key_values is None:
@@ -64,7 +64,14 @@ class FeedbackTransformerDecoder(DecoderPreTrainedModel):
                 attention_mask,
                 document_ids,
             )
-            return self.block.forward_reference(x, document_ids=document_ids, attention_mask=attention_mask)[0]
+            return self.block.forward_reference(
+                x,
+                document_ids=document_ids,
+                attention_mask=attention_mask,
+                checkpoint_chunk_size=checkpoint_chunk_size,
+            )[0]
+        if checkpoint_chunk_size:
+            raise ValueError("checkpoint_chunk_size requires an uncached forward")
         x = cast_residual(inputs_embeds, residual_dtype=self.config.residual_dtype)
         return self._forward_cached(x, past_key_values, position_ids, document_ids, last_token_only)
 

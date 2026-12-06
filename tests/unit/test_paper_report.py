@@ -48,14 +48,7 @@ def runtime_run(tmp_path):
                 ),
             }
             (directory / "cases" / f"{name}.json").write_text(json.dumps(case))
-    (directory / "run.json").write_text(
-        json.dumps(
-            {
-                "completed_cases": names,
-                "source": {"sha256": "source"},
-            }
-        )
-    )
+    (directory / "run.json").write_text(json.dumps({"completed_cases": names}))
     return directory
 
 

@@ -10,7 +10,6 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from benchmarks._measurement import checkpoint_files
 from evals.execution import evaluate as evaluate_tokens
 from evals.loading import load_complete_model
 from training.compile import compile_evaluation
@@ -37,10 +36,10 @@ def main() -> None:
     add_compile_argument(parser)
     args = parser.parse_args()
     with execution_policy(args.compile):
-        _run(args, parser)
+        _run(args)
 
 
-def _run(args, parser):
+def _run(args):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     # Preserve the paper checkpoint's master weights; GEMMs use BF16 autocast.
@@ -69,7 +68,6 @@ def _run(args, parser):
         "batch_size": args.batch_size,
         "loss_backend": args.loss_backend,
         "model": args.model,
-        "checkpoint": checkpoint_files(args.model) if Path(args.model).is_dir() else None,
         "model_config": model.config.to_dict(),
         "loss": loss_sum / token_count,
         "perplexity": math.exp(loss_sum / token_count),

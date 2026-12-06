@@ -4,7 +4,6 @@ import json
 import subprocess
 import sys
 import threading
-from pathlib import Path
 
 import pytest
 
@@ -80,19 +79,6 @@ def test_exact_tokens_reject_equal_sum_sequences():
         collect_trials(lambda: ({"seconds": 1}, next(outputs)), 2)
 
 
-def test_source_snapshot_includes_untracked_code_and_detects_changes(tmp_path, monkeypatch):
-    code = tmp_path / "new.py"
-    code.write_text("value = 1\n")
-    monkeypatch.setattr(measurement, "source_files", lambda: {"src/new.py": code})
-    original = measurement.snapshot_source(tmp_path / "sources")
-    assert (Path(original["archive"]) / "src/new.py").read_text() == code.read_text()
-    measurement.verify_sources(original)
-    code.write_text("value = 2\n")
-    with pytest.raises(RuntimeError, match="source changed"):
-        measurement.verify_sources(original)
-    assert measurement.snapshot_source(tmp_path / "sources")["sha256"] != original["sha256"]
-
-
 def test_report_requires_finished_sweep_and_flags_nonmonotonicity(tmp_path):
     measurement.write_json(
         tmp_path / "run.json",
@@ -146,20 +132,15 @@ def test_reporting_does_not_import_torch():
     )
 
 
-def test_finished_profile_persists_source_identity(tmp_path, monkeypatch):
+def test_finished_profile_records_profiled_status(tmp_path, monkeypatch):
     from benchmarks import _runner, generation
 
-    measurement.write_json(tmp_path / "run.json", {"source": {}, "checkpoints": {"wm": {}}})
     path = tmp_path / "cases" / "case.json"
     measurement.write_json(
         path, {"case_id": "case", "status": "pending", "workload": {"model": "wm", "profile": "trace.json"}}
     )
-    verifies = []
-    monkeypatch.setattr(_runner, "verify_sources", lambda _: verifies.append(True))
-    monkeypatch.setattr(_runner, "input_files", lambda _: {})
     monkeypatch.setattr(generation, "benchmark", lambda _: {"trace": "trace.json"})
     _runner.run_worker(path, generation.benchmark)
-    assert len(verifies) == 2
     assert json.loads(path.read_text())["status"] == "profiled"
 
 
@@ -190,26 +171,3 @@ def test_csv_preserves_run_and_workload_identity(tmp_path, monkeypatch):
         (row,) = csv.DictReader(stream)
     assert (row["run_id"], row["workload_phase"], row["phase"]) == ("distinct-run", "end-to-end", "decode")
     assert row["budget_accounted_bytes"] == "123"
-
-
-def test_concurrent_snapshots_never_publish_partial_files(tmp_path, monkeypatch):
-    code = tmp_path / "model.py"
-    code.write_text("complete source")
-    monkeypatch.setattr(measurement, "source_files", lambda: {"model.py": code})
-    copy = measurement.shutil.copyfile
-    nested = []
-    published = []
-
-    def interrupted_copy(source, target):
-        if not nested:
-            Path(target).write_text("partial")
-            nested.append(None)
-            nested[0] = measurement.snapshot_source(tmp_path / "archive")
-            published.append((Path(nested[0]["archive"]) / "model.py").stat().st_ino)
-        return copy(source, target)
-
-    monkeypatch.setattr(measurement.shutil, "copyfile", interrupted_copy)
-    actual = measurement.snapshot_source(tmp_path / "archive")
-    assert nested[0] == actual
-    # Replacing another writer's published inode can invalidate NFS readers.
-    assert (Path(actual["archive"]) / "model.py").stat().st_ino == published[0]

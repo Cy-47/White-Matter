@@ -9,12 +9,7 @@ import pytest
 import torch
 
 from benchmarks import _runner, training
-from benchmarks._measurement import source_files
 from training.recipes import load_recipe
-
-
-def test_training_source_is_in_benchmark_identity():
-    assert "training/step.py" in source_files()
 
 
 def test_packed_inputs_are_deterministic_and_rank_specific():

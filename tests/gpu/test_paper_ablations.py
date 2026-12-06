@@ -1,9 +1,11 @@
 """Production-feature gradient gates for the paper ablation implementations."""
 
 import copy
+from contextlib import nullcontext
 
 import pytest
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModelForCausalLM
 
 from studies.rank.depth_causal import DepthCausalConfig
@@ -57,7 +59,8 @@ def _run(model, ids, *, compiled: bool, passes: int, gradient_passes: int):
     inputs = model.get_input_embeddings()(ids)
     inputs.retain_grad()
     runner = compile_training_forward(TrainingForward(model)) if compiled else TrainingForward(model)
-    with attention_kernel_context("cuda"), model_autocast_context("cuda"):
+    reference_attention = sdpa_kernel(SDPBackend.MATH) if not compiled else nullcontext()
+    with attention_kernel_context("cuda"), model_autocast_context("cuda"), reference_attention:
         hidden = runner(inputs, passes, gradient_passes, token_ids=ids, compute_ce=False)
         loss = runner(inputs, passes, gradient_passes, token_ids=ids, compute_ce=True)
     loss.backward()
@@ -128,6 +131,36 @@ def test_jacobi_checkpoint_matches_uncheckpointed_full_training_gradients():
 
     with patch.object(attention_module, "cyclic_attention", side_effect=reject_tilelang):
         actual = _run(optimized, ids, compiled=True, passes=3, gradient_passes=2)
+    _compare(actual, expected)
+
+
+@pytest.mark.parametrize("passes", [1, 2])
+@pytest.mark.parametrize("mode", ["tp", "c4", "c8", "c16"])
+def test_zero_no_grad_compiled_training_matches_reference(mode, passes):
+    pytest.importorskip("flash_attn" if mode == "tp" else "tilelang")
+    register_models()
+    configure_precision("cuda")
+    torch.manual_seed(1503)
+    config = _configuration(
+        num_kv_channels=8,
+        num_passes=passes,
+        router_prior="cyclic:0.25",
+        execution_mode="jacobi" if mode == "tp" else "cyclic",
+        cyclic_groups=1 if mode == "tp" else int(mode[1:]),
+        checkpoint_jacobi_passes=mode == "tp",
+        include_top_output=True,
+        use_dummy_token=False,
+    )
+    optimized = AutoModelForCausalLM.from_config(config).cuda().train()
+    reference = copy.deepcopy(optimized)
+    reference.model.decoder.block.checkpoint_jacobi_passes = False
+    for layer in reference.model.decoder.block.layers:
+        layer.self_attn._force_strict_reference = True
+        layer.self_attn._force_cyclic_reference = True
+    configure_training_compilation(optimized)
+    ids = _ids()
+    expected = _run(reference, ids, compiled=False, passes=passes, gradient_passes=passes)
+    actual = _run(optimized, ids, compiled=True, passes=passes, gradient_passes=passes)
     _compare(actual, expected)
 
 

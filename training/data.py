@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -13,6 +14,15 @@ from torch.utils.data import DataLoader
 
 def load_cache_metadata(cache_dir: Path) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads((Path(cache_dir) / "cache_meta.json").read_text()))
+
+
+def verify_cache_tokenizer(metadata: dict[str, Any], tokenizer: str) -> None:
+    expected = (metadata.get("tokenizer") or {}).get("tokenizer_sha256")
+    tokenizer_json = Path(tokenizer).expanduser() / "tokenizer.json"
+    if expected and tokenizer_json.is_file():
+        actual = hashlib.sha256(tokenizer_json.read_bytes()).hexdigest()
+        if actual != expected:
+            raise ValueError(f"tokenizer SHA-256 mismatch: cache expects {expected}, got {actual}")
 
 
 def split_row_indices(

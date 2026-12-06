@@ -153,13 +153,12 @@ def evaluate_curve(
 def main():
     """Score explicit pass budgets with the shared, resumable curve evaluator."""
     import argparse
-    import hashlib
     import json
     from pathlib import Path
 
     from torch.utils.data import DataLoader
 
-    from benchmarks._measurement import checkpoint_files, digest, source_files, write_json
+    from benchmarks._measurement import write_json
     from evals.loading import load_complete_model
     from training.compile import compile_evaluation
     from training.data import TokenCacheDataset, load_cache_metadata
@@ -186,33 +185,29 @@ def main():
         if args.cyclic_groups is not None:
             model.config.execution_mode = "cyclic"
             model.config.cyclic_groups = args.cyclic_groups
-        binding = {
-            "checkpoint": checkpoint_files(args.model),
-            "data_metadata_sha256": digest(args.data_dir / "cache_meta.json"),
-            "source_sha256": hashlib.sha256(
-                json.dumps({k: digest(v) for k, v in source_files().items()}, sort_keys=True).encode()
-            ).hexdigest(),
-            "config": model.config.to_dict(),
-            "batch_size": args.batch_size,
-            "first_pass": args.first_pass,
-            "last_pass": args.last_pass,
-            "compiled": args.compile,
-            "loss_backend": "cce",
-        }
-        # Saved JSON converts integer config keys to strings.
-        binding = json.loads(json.dumps(binding))
+        settings = json.loads(
+            json.dumps(
+                {
+                    "model": str(args.model),
+                    "data_dir": str(args.data_dir),
+                    "config": model.config.to_dict(),
+                    "batch_size": args.batch_size,
+                    "first_pass": args.first_pass,
+                    "last_pass": args.last_pass,
+                    "compiled": args.compile,
+                    "loss_backend": "cce",
+                }
+            )
+        )
         if args.output.exists():
-            result = json.loads(args.output.read_text())
-            if result.get("binding") != binding:
-                raise ValueError("completed pass curve differs from current checkpoint/data/source/settings")
             print(f"Already complete: {args.output}")
             return
         progress = args.output.with_suffix(".progress.json")
         state = None
         if progress.exists():
             saved = json.loads(progress.read_text())
-            if saved.get("binding") != binding:
-                raise ValueError("pass-curve resume differs from current checkpoint/data/source/settings")
+            if saved.get("settings") != settings:
+                raise ValueError("pass-curve resume differs from current model/data/settings")
             state = saved["state"]
         if args.compile:
             compile_evaluation(model, eager_pass_loop=True)
@@ -230,7 +225,7 @@ def main():
         )
 
         def save_state(value):
-            write_json(progress, {"binding": binding, "state": value})
+            write_json(progress, {"settings": settings, "state": value})
 
         rows, final_state, _ = evaluate_curve(
             model,
@@ -245,7 +240,12 @@ def main():
             args.output,
             {
                 "protocol": "heldout_pass_curve",
-                "binding": binding,
+                "model": str(args.model),
+                "data_dir": str(args.data_dir),
+                "compiled": args.compile,
+                "loss_backend": "cce",
+                "first_pass": args.first_pass,
+                "last_pass": args.last_pass,
                 "training_model_config": training_config,
                 "model_config": model.config.to_dict(),
                 "batch_size": args.batch_size,

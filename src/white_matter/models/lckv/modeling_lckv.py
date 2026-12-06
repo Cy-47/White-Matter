@@ -129,11 +129,14 @@ class LCKVDecoder(DecoderPreTrainedModel):
         if past_key_values is None:
             x = self.block(x, num_passes=num_passes, num_gradient_passes=num_gradient_passes, document_ids=document_ids)
         elif not past_key_values.get_seq_length() and self.config.prefill_mode == "jacobi":
+            block_document_ids = (
+                past_key_values.document_ids if past_key_values.document_ids is not None else document_ids
+            )
             x, (keys, values) = self.block(
                 x,
                 num_passes=num_passes,
                 num_gradient_passes=0,
-                document_ids=document_ids,
+                document_ids=block_document_ids,
                 output_final_state=True,
             )
             past_key_values.update(keys[:, 0], values[:, 0], self.config.num_pre_layers)

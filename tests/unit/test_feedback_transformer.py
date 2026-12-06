@@ -1,6 +1,7 @@
 """Independent arithmetic and cache checks for Fan et al. feedback memory."""
 
 import copy
+import importlib
 
 import pytest
 import torch
@@ -102,6 +103,63 @@ def test_feedback_block_matches_independent_arithmetic_and_gradients():
         torch.testing.assert_close(gradient, rows[1][4][name], rtol=2e-5, atol=2e-6)
 
 
+@pytest.mark.parametrize("chunk_size", [1, 2, 4])
+@pytest.mark.parametrize("packed", [False, True])
+def test_checkpoint_preserves_outputs_prefixes_and_full_bptt(chunk_size, packed):
+    torch.manual_seed(19)
+    reference = _model().model.decoder.block
+    actual = copy.deepcopy(reference)
+    inputs = torch.randn(2, 7, 32)
+    documents = torch.tensor([[0, 0, 0, 1, 1, 2, 2], [0, 1, 1, 1, 1, 2, 3]]) if packed else None
+    rows = []
+    for block, size in ((reference, 0), (actual, chunk_size)):
+        x = inputs.clone().requires_grad_()
+        output, keys, values = block.forward_reference(x, document_ids=documents, checkpoint_chunk_size=size)
+        # Prefix outputs ensure their adjoints cross each checkpoint boundary.
+        (output.square().mean() + keys.square().mean() + values.square().mean()).backward()
+        rows.append(
+            (
+                output.detach(),
+                keys.detach(),
+                values.detach(),
+                x.grad,
+                {name: parameter.grad for name, parameter in block.named_parameters()},
+            )
+        )
+    for left, right in zip(rows[0][:4], rows[1][:4], strict=True):
+        torch.testing.assert_close(left, right, rtol=2e-5, atol=2e-6)
+    for name, gradient in rows[0][4].items():
+        assert gradient is not None, name
+        torch.testing.assert_close(gradient, rows[1][4][name], rtol=2e-5, atol=2e-6)
+
+
+def test_checkpoint_future_loss_reaches_earlier_chunk_inputs():
+    torch.manual_seed(20)
+    block = _model().model.decoder.block
+    x = torch.randn(1, 7, 32, requires_grad=True)
+    output = block.forward_reference(x, checkpoint_chunk_size=2)[0]
+    output[:, -1].square().sum().backward()
+    assert x.grad[:, :2].abs().sum() > 0
+
+
+def test_decoder_routes_checkpoint_size_with_packed_documents():
+    torch.manual_seed(21)
+    reference = _model().model.decoder
+    actual = copy.deepcopy(reference)
+    inputs = torch.randn(2, 7, 32)
+    documents = torch.tensor([[0, 0, 0, 1, 1, 2, 2], [0, 1, 1, 1, 1, 2, 3]])
+    results = []
+    for decoder, chunk_size in ((reference, 0), (actual, 16)):
+        x = inputs.clone().requires_grad_()
+        output = decoder(x, document_ids=documents, checkpoint_chunk_size=chunk_size)
+        output.square().mean().backward()
+        results.append((output, x.grad, {name: p.grad for name, p in decoder.named_parameters()}))
+    for left, right in zip(results[0][:2], results[1][:2], strict=True):
+        torch.testing.assert_close(left, right, rtol=2e-5, atol=2e-6)
+    for name, gradient in results[0][2].items():
+        torch.testing.assert_close(gradient, results[1][2][name], rtol=2e-5, atol=2e-6)
+
+
 def test_cached_prefill_chunks_and_decode_match_full_prefix():
     torch.manual_seed(13)
     model = _model().eval()
@@ -162,15 +220,22 @@ def test_document_cached_prefill_and_decode_match_independent_documents(packed):
 def test_differentiable_prefix_never_uses_decode_kernel(monkeypatch):
     from white_matter.layers import white_matter as attention_module
 
-    original = attention_module.attention_forward
+    strict_module = importlib.import_module("white_matter.ops.strict_causal_attention")
+    original = attention_module.strict_causal_attention
     calls = []
 
     def checked_attention(*args, **kwargs):
         calls.append(kwargs)
-        assert kwargs["cache_seqlens"] is None, "differentiable prefix must not select the decode kernel"
+        assert all(tensor.requires_grad for tensor in args[:3])
+        assert kwargs["kv_lengths"] is None, "differentiable prefix must not supply decode lengths"
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(attention_module, "attention_forward", checked_attention)
+    def reject_decode(*args, **kwargs):
+        pytest.fail("differentiable prefix selected a decode kernel")
+
+    monkeypatch.setattr(attention_module, "strict_causal_attention", checked_attention)
+    monkeypatch.setattr(strict_module, "flash_attention_decode", reject_decode)
+    monkeypatch.setattr(strict_module, "torch_flash_decode", reject_decode)
     model = _model().train()
     ids = torch.tensor([[1, 2, 3]])
     model(ids, labels=ids).loss.backward()

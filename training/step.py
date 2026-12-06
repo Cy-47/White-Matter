@@ -9,6 +9,7 @@ from training.forward import TrainingForward
 from training.losses import cce_linear_cross_entropy, checkpointed_linear_cross_entropy
 from training.optim import clip_grad_norm_if_needed_, post_clip_norm_for_monitoring
 from training.precision import assert_precision_contract, attention_kernel_context
+from training.schedules import PassSampler
 from white_matter.modules.precision import cast_residual, model_autocast_context, residual_activation_dtype
 
 
@@ -34,7 +35,19 @@ def prepare_training_forward(model, recipe, batch_size, *, compiled=True):
     return compile_training_forward(runner) if compiled else runner
 
 
-def training_gradients(model, training_forward, optimizers, batches, recipe, *, world=1, check_gradients=False):
+def training_gradients(
+    model,
+    training_forward,
+    optimizers,
+    batches,
+    recipe,
+    *,
+    world=1,
+    check_gradients=False,
+    pass_choice=None,
+    local_accumulation_steps=None,
+    accumulation_scale=None,
+):
     """Consume one update's microbatches, returning loss/norm and clipped gradients.
 
     The caller owns data loading, nonfinite-update policy, and optimizer stepping.
@@ -43,22 +56,29 @@ def training_gradients(model, training_forward, optimizers, batches, recipe, *, 
     residual_dtype = recipe.model.residual_dtype
     decoder_input_dtype = residual_activation_dtype(device, residual_dtype)
     params = optimizers.parameters
-    grad_accum_steps = recipe.gradient_accumulation_steps
+    grad_accum_steps = (
+        recipe.gradient_accumulation_steps if local_accumulation_steps is None else local_accumulation_steps
+    )
     max_grad_norm = recipe.optimizer.max_gradient_norm
-    iterative = recipe.model.execution_mode in {"cyclic", "jacobi"}
-    num_gradient_passes = recipe.gradient_passes if iterative else 1
-    num_passes = num_gradient_passes + (recipe.no_gradient_passes if iterative else 0)
+    if pass_choice is None:
+        if recipe.pass_mixture is not None:
+            raise ValueError("mixture updates require an explicit pass_choice")
+        pass_choice = PassSampler(recipe).at(0)
+    num_gradient_passes = pass_choice.gradient_passes
+    num_passes = pass_choice.num_passes
     external_ce_enabled = training_forward.external_ce
     ar_ce_token_chunk_size = 4096
     batches = iter(batches)
     # Local clipping precedes accumulation; averaging and the final clip follow.
     loss_sum = torch.zeros((), device=device, dtype=torch.float64)
-    accumulation_scale = 1.0 / grad_accum_steps
+    accumulation_scale = 1.0 / grad_accum_steps if accumulation_scale is None else accumulation_scale
     accumulated_grads = None
     microbatch_norm = None
     for microbatch in range(grad_accum_steps):
         model.zero_grad(set_to_none=True)
         input_ids = next(batches)
+        if input_ids is None:
+            continue
         with attention_kernel_context(device), model_autocast_context(device):
             decoder_inputs = None
             if check_gradients and microbatch == 0:
@@ -125,6 +145,10 @@ def training_gradients(model, training_forward, optimizers, batches, recipe, *, 
         for index, parameter in enumerate(params):
             if accumulated_grads[index] is not None:
                 parameter.grad = accumulated_grads[index].mul_(accumulation_scale)
+    elif accumulation_scale != 1.0:
+        for parameter in params:
+            if parameter.grad is not None:
+                parameter.grad.mul_(accumulation_scale)
     if world > 1:
         # One standard model parameter walk covers the decoder and its
         # embedding/norm/head modules.
@@ -139,7 +163,9 @@ def training_gradients(model, training_forward, optimizers, batches, recipe, *, 
         pending_loss.wait()
     loss_value = float(mean_loss)
     # With one local micro-batch, reuse the identical earlier clip norm.
-    reuse_microbatch_norm = grad_accum_steps == 1 and world == 1 and microbatch_norm is not None
+    reuse_microbatch_norm = (
+        grad_accum_steps == 1 and world == 1 and accumulation_scale == 1.0 and microbatch_norm is not None
+    )
     if reuse_microbatch_norm:
         grad_norm = post_clip_norm_for_monitoring(
             microbatch_norm,

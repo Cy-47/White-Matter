@@ -35,11 +35,10 @@ def test_jacobi_reuses_document_schedule_and_preserves_isolation(monkeypatch, ar
 
     from white_matter.blocks import lckv
     from white_matter.blocks._execution import jacobi
-    from white_matter.layers import white_matter
     from white_matter.ops import prepare_strict_causal_metadata
 
     prepare = Mock(wraps=prepare_strict_causal_metadata)
-    for module in (jacobi, lckv, white_matter):
+    for module in (jacobi, lckv):
         monkeypatch.setattr(module, "prepare_strict_causal_metadata", prepare)
     model = AutoModelForCausalLM.from_config(tiny_config(architecture, execution_mode="jacobi", num_passes=3)).train(
         training
@@ -255,3 +254,29 @@ def test_ar_graph_requires_document_separator():
     model = AutoModelForCausalLM.from_config(config)
     with pytest.raises(ValueError, match="document_separator_token_id"):
         TrainingForward(model).capture_ar_graph(torch.zeros(1, 2, config.hidden_size))
+
+
+def test_decoder_config_accepts_int_for_float_hyperparameters():
+    from white_matter import WhiteMatterConfig
+
+    config = WhiteMatterConfig(rope_theta=10_000, rms_norm_eps=1)
+    assert type(config.rope_theta) is float
+    assert config.rope_theta == 10_000.0
+    assert type(config.rms_norm_eps) is float
+    assert config.rms_norm_eps == 1.0
+    for field in ("rope_theta", "rms_norm_eps"):
+        for bad in (True, False, 0, -1, float("inf"), float("nan")):
+            with pytest.raises(ValueError, match=field):
+                WhiteMatterConfig(**{field: bad})
+
+
+def test_white_matter_api_exports_and_cyclic_checkpoint_validation():
+    import white_matter
+
+    for suffix in ("Config", "PreTrainedModel", "Model", "ForCausalLM"):
+        assert hasattr(white_matter, f"FeedbackTransformer{suffix}")
+    model = AutoModelForCausalLM.from_config(tiny_config("white_matter", execution_mode="cyclic"))
+    assert "Qwen3DecoderLayer" in model.model.decoder._no_split_modules
+    inputs = model.get_input_embeddings()(torch.tensor([[1, 2, 3, 4]]))
+    with pytest.raises(ValueError, match="checkpoint"):
+        model.model.decoder(inputs, checkpoint_chunk_size=2)

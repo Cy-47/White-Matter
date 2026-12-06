@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -61,6 +62,11 @@ def train(
     starts = np.linspace(0, n_train - rows_per_window, windows, dtype=np.int64)
 
     tokenizer_file = source_tokenizer / "tokenizer.json" if source_tokenizer.is_dir() else source_tokenizer
+    expected_sha256 = (metadata.get("tokenizer") or {}).get("tokenizer_sha256")
+    if expected_sha256 is not None:
+        actual_sha256 = hashlib.sha256(tokenizer_file.read_bytes()).hexdigest()
+        if actual_sha256 != expected_sha256:
+            raise ValueError("source tokenizer SHA-256 does not match the packed cache")
     source_text = tokenizer_file.read_text(encoding="utf-8")
     source = Tokenizer.from_str(source_text)
     eos_id = source.token_to_id(EOS)

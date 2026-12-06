@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import math
+import signal
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -18,11 +20,8 @@ from training.checkpoint import (
     gather_rng_states_for_rank0,
     load_training_checkpoint,
     resolve_training_resume,
-    resolved_config_sha256,
     restore_rng_states,
     save_training_checkpoint,
-    training_source_sha256,
-    validate_resume_training_identity,
 )
 from training.data import _new_loader_iterator, _resume_sequential_loader
 from training.distributed import (
@@ -37,6 +36,7 @@ from training.optim import (
     step_optimizers,
 )
 from training.recipes import TrainingRecipe, per_rank_batch_size
+from training.schedules import PassSampler
 from training.step import prepare_training_forward, training_gradients
 from white_matter.compilation import execution_policy
 
@@ -46,26 +46,20 @@ def log(msg: str) -> None:
 
 
 @execution_policy()
-def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
+def train(recipe: TrainingRecipe, args: argparse.Namespace) -> int:
+    """Run the distributed training lifecycle with exact resume."""
 
     attention_implementation = "flash_attention_2"
-    compile_mode = "default"
-    checkpoint_chunk_size = 16 if recipe.model.execution_mode == "autoregressive" and not recipe.ar_cuda_graph else 0
-    cache_dir = Path(args.data_dir).expanduser().resolve()
-    cfg = {
-        "recipe_sha256": recipe.sha256,
-        "runtime": {
-            "attention_implementation": attention_implementation,
-            "compile_mode": compile_mode,
-            "ar_checkpoint_chunk_size": checkpoint_chunk_size,
-        },
-        "cache_dir": str(cache_dir),
-    }
-    training_source_digest = training_source_sha256(model_config=recipe.model)
-    metrics_provenance = {
-        "resolved_config_sha256": resolved_config_sha256(cfg),
-        "training_source_sha256": training_source_digest,
-    }
+    stream_revision = getattr(args, "stream_revision", None)
+    cache_dir = Path(args.data_dir).expanduser().resolve() if args.data_dir else None
+    logical_world = getattr(args, "logical_world_size", None)
+    if logical_world is not None:
+        if not stream_revision:
+            raise ValueError("logical world size requires streaming")
+        if recipe.model.model_type != "vanilla" or recipe.pass_mixture is not None:
+            raise ValueError("logical world migration requires fixed-pass vanilla")
+        if any(value for key, value in recipe.model.to_dict().items() if "dropout" in key):
+            raise ValueError("logical world migration requires zero dropout")
     results_path = Path(args.output_dir).expanduser().resolve()
     resume_checkpoint = resolve_training_resume(results_path, args.resume_from_checkpoint)
     rank, world, local_rank, device, is_rank0 = setup_distributed()
@@ -75,7 +69,7 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
     rng = np.random.default_rng(seed)
     from transformers import AutoModelForCausalLM
 
-    from training.data import TokenCacheDataset, load_cache_metadata
+    from training.data import TokenCacheDataset, load_cache_metadata, verify_cache_tokenizer
     from training.precision import (
         configure_precision,
         describe_precision_policy,
@@ -83,7 +77,12 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
 
     residual_dtype = recipe.model.residual_dtype
     # Splits — read canonical spec from cache metadata.
-    splits = load_cache_metadata(cache_dir)["splits"]
+    if stream_revision:
+        splits = {"n_train": recipe.steps * recipe.global_batch_size, "n_val": 0, "n_test": 0}
+    else:
+        cache_meta = load_cache_metadata(cache_dir)
+        verify_cache_tokenizer(cache_meta, recipe.data.tokenizer)
+        splits = cache_meta["splits"]
     n_train = int(splits["n_train"])
     n_val = int(splits["n_val"])
     n_test = int(splits["n_test"])
@@ -92,12 +91,9 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
         log(describe_precision_policy(device, residual_dtype))
         log(f"split meta: n_train={n_train} n_val={n_val} n_test={n_test}")
 
-    iterative = recipe.model.execution_mode in {"cyclic", "jacobi"}
-    num_gradient_passes = recipe.gradient_passes if iterative else 1
-    no_gradient_passes = recipe.no_gradient_passes if iterative else 0
-    num_passes = num_gradient_passes + no_gradient_passes
+    pass_sampler = PassSampler(recipe)
     if is_rank0:
-        log(f"recipe={recipe.name} gradient_passes={num_gradient_passes} no_gradient_passes={no_gradient_passes}")
+        log(f"recipe={recipe.name} pass_schedule={recipe.pass_mixture or pass_sampler.fixed}")
 
     # Build model.
     configure_precision(device)
@@ -112,7 +108,11 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
         if is_rank0:
             log("distributed: broadcast embeddings and final normalization from rank 0")
 
-    bs = per_rank_batch_size(recipe, world)
+    bs = per_rank_batch_size(recipe, logical_world or world)
+    logical_microbatches = (logical_world or world) * recipe.gradient_accumulation_steps
+    if logical_world is not None and world > logical_microbatches:
+        raise ValueError("each physical rank must receive at least one logical microbatch")
+    local_accumulation_steps = math.ceil(logical_microbatches / world)
     seq_len = recipe.data.sequence_length
     training_forward = prepare_training_forward(model, recipe, bs)
 
@@ -122,43 +122,43 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
 
     grad_accum_steps = recipe.gradient_accumulation_steps
 
-    resume_config = {**cfg, "batch_size": bs, "world_size": world}
-    resume_config_sha256 = resolved_config_sha256(resume_config)
-
     # Sequential token data. Packed-document boundaries are derived from EOS
     # inside TrainingForward for every architecture.
-    train_ds = TokenCacheDataset(
-        cache_dir,
-        split="train",
-        sequence_length=seq_len,
-        n_train=n_train,
-        n_val=n_val,
-        n_test=n_test,
-    )
-    sampler = (
-        DistributedSampler(
+    loader = sampler = None
+    steps_per_epoch = recipe.steps
+    if not stream_revision:
+        train_ds = TokenCacheDataset(
+            cache_dir,
+            split="train",
+            sequence_length=seq_len,
+            n_train=n_train,
+            n_val=n_val,
+            n_test=n_test,
+        )
+        sampler = (
+            DistributedSampler(
+                train_ds,
+                num_replicas=world,
+                rank=rank,
+                shuffle=False,
+                drop_last=True,
+            )
+            if world > 1
+            else None
+        )
+        loader = DataLoader(
             train_ds,
-            num_replicas=world,
-            rank=rank,
+            batch_size=bs,
             shuffle=False,
+            sampler=sampler,
+            num_workers=2,
+            pin_memory=True,
             drop_last=True,
         )
-        if world > 1
-        else None
-    )
-    loader = DataLoader(
-        train_ds,
-        batch_size=bs,
-        shuffle=False,
-        sampler=sampler,
-        num_workers=2,
-        pin_memory=True,
-        drop_last=True,
-    )
-    steps_per_epoch = max(
-        1,
-        (len(sampler) if sampler is not None else len(train_ds)) // (bs * grad_accum_steps),
-    )
+        steps_per_epoch = max(
+            1,
+            (len(sampler) if sampler is not None else len(train_ds)) // (bs * grad_accum_steps),
+        )
     if is_rank0:
         log(
             f"batch: per_rank={bs} global={bs * world} grad_accum={grad_accum_steps} "
@@ -211,7 +211,6 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
     metrics = MetricsLogger(
         results_path / "metrics.jsonl",
         enabled=is_rank0,
-        constant_fields=metrics_provenance,
     )
 
     def save_model_for_eval(path: Path, *, step: int) -> None:
@@ -219,18 +218,14 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
         model.config.training_step = int(step)
         model.config.training_sequence_length = recipe.data.sequence_length
         model.config.recipe_name = str(recipe.name)
-        model.config.recipe_sha256 = resume_config_sha256
+        if recipe.pass_mixture is not None:
+            model.config.training_pass_mixture = asdict(recipe.pass_mixture)
         model.save_pretrained(path, safe_serialization=True)
 
     n_skipped = 0  # steps whose grad was non-finite → opt.step() skipped
     start_step = 0
     if resume_checkpoint.exists():
         checkpoint = load_training_checkpoint(resume_checkpoint)
-        validate_resume_training_identity(
-            checkpoint,
-            current_config_sha256=resume_config_sha256,
-            current_source_sha256=training_source_digest,
-        )
         checkpoint_step = checkpoint.get("step")
         if type(checkpoint_step) is not int or not 0 <= checkpoint_step <= recipe.steps:
             raise ValueError(f"checkpoint step must be in [0, {recipe.steps}], got {checkpoint_step!r}")
@@ -255,6 +250,7 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
             rank=rank,
             world_size=world,
             cuda_device=local_rank,
+            allow_world_size_change=(logical_world is not None),
         )
         n_skipped = int(checkpoint.get("n_skipped", 0))
         metrics.restore_rolling(checkpoint.get("rolling", {}))
@@ -268,6 +264,12 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
             )
         # All model/optimizer/RNG state has been copied into its live owner. Drop
         # the multi-GB CPU payload on every rank before training resumes.
+        stream_state = checkpoint.get("stream_state") if stream_revision else None
+        if stream_revision and stream_state is None:
+            raise ValueError("streaming resume requires checkpoint stream_state")
+    else:
+        stream_state = None
+    if resume_checkpoint.exists():
         del checkpoint
     last_full_checkpoint_step = start_step if resume_checkpoint.exists() else None
     if world > 1:
@@ -282,18 +284,6 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
     # Resume by batches, including partial epochs under gradient accumulation.
     iterator = None
     epoch = 0
-    if start_step < recipe.steps:
-        total_batches = start_step * grad_accum_steps
-        iterator, epoch, skip_batches, batches_per_epoch = _resume_sequential_loader(
-            loader,
-            total_batches=total_batches,
-            sampler=sampler,
-        )
-        if skip_batches > 0 and is_rank0:
-            log(
-                f"RESUME: fast-forwarded sequential loader by {skip_batches} batches "
-                f"into epoch {epoch} ({skip_batches}/{batches_per_epoch})"
-            )
 
     def _save_training_checkpoint(
         next_step: int,
@@ -332,120 +322,208 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
                 rolling=metrics.rolling_state(),
                 cfg_name=recipe.name,
                 seed=seed,
-                training_config_sha256=resume_config_sha256,
-                training_source_sha256=training_source_digest,
                 rng_states_by_rank=rng_states,
                 opt_muon_state=muon_state,
-                extra={"residual_dtype": residual_dtype},
+                extra={
+                    "residual_dtype": residual_dtype,
+                    **({"stream_state": loader.state_dict()} if stream_revision else {}),
+                },
             )
         if world > 1:
             dist.barrier()
 
+    stop_requested = False
+    should_stop = False
+
+    def request_stop(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    previous_handlers = {}
+    save_every_seconds = getattr(args, "save_every_seconds", 0.0)
+    last_save_time = time.monotonic()
     completed_steps = start_step
-    gradients_checked = False
-    for step in range(start_step, recipe.steps):
-        completed_steps = step + 1
-        # Recipe pass counts are fixed across ranks and micro-batches.
-        check_gradients = not gradients_checked and num_gradient_passes > 0
+    checked_choices = set()
+    try:
+        if stream_revision:
+            from training.streaming import LogicalStreamingBatches, StreamingBatches
 
-        cur_lr = set_learning_rate(
-            optimizers,
-            step=step,
-            total_steps=recipe.steps,
-            schedule=lr_schedule,
-            warmup_frac=warmup_frac,
-            floor_frac=recipe.optimizer.minimum_lr_fraction,
-        )
+            loader_class = LogicalStreamingBatches if logical_world is not None else StreamingBatches
+            loader = loader_class(
+                revision=stream_revision,
+                tokenizer=recipe.data.tokenizer,
+                tokenizer_revision=args.tokenizer_revision,
+                sequence_length=seq_len,
+                batch_size=bs,
+                rank=rank,
+                world=world,
+                device=device,
+                state=stream_state,
+                **(
+                    {"logical_world": logical_world, "accumulation_steps": grad_accum_steps}
+                    if logical_world is not None
+                    else {}
+                ),
+            )
+            if is_rank0 and loader.stream.state["consumed_rows"] != start_step * recipe.global_batch_size:
+                raise ValueError("stream checkpoint position differs from completed training steps")
+            iterator = iter(loader)
+        elif start_step < recipe.steps:
+            total_batches = start_step * grad_accum_steps
+            iterator, epoch, skip_batches, batches_per_epoch = _resume_sequential_loader(
+                loader,
+                total_batches=total_batches,
+                sampler=sampler,
+            )
+            if skip_batches > 0 and is_rank0:
+                log(
+                    f"RESUME: fast-forwarded sequential loader by {skip_batches} batches "
+                    f"into epoch {epoch} ({skip_batches}/{batches_per_epoch})"
+                )
 
-        def microbatches():
-            nonlocal iterator, epoch
-            for _ in range(grad_accum_steps):
-                try:
-                    batch = next(iterator)
-                except StopIteration:
-                    epoch += 1
-                    if sampler is not None:
-                        sampler.set_epoch(epoch)
-                    iterator = _new_loader_iterator(loader)
-                    batch = next(iterator)
-                yield batch["input_ids"].to(device=device, non_blocking=True)
+        for signum in (signal.SIGUSR1, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(signum, request_stop)
 
-        loss_value, grad_norm = training_gradients(
-            model,
-            training_forward,
-            optimizers,
-            microbatches(),
-            recipe,
-            world=world,
-            check_gradients=check_gradients,
-        )
-        if check_gradients:
-            gradients_checked = True
-            if is_rank0:
-                log("precision/gradient audit PASS")
-        # Never apply an optimizer update to non-finite gradients.
-        gn = float(grad_norm)
-        if not torch.isfinite(grad_norm):
-            n_skipped += 1
-            if is_rank0:
-                log(f"step {step + 1}: non-finite grad_norm ({gn}); update skipped")
-            metrics.log_raw({"step": step, "skipped": True, "grad_norm": str(gn)})
-            model.zero_grad(set_to_none=True)
-            continue
-        step_optimizers(optimizers)
+        for step in range(start_step, recipe.steps):
+            completed_steps = step + 1
+            step_start = time.monotonic()
+            pass_choice = pass_sampler.at(step)
+            num_gradient_passes = pass_choice.gradient_passes
+            no_gradient_passes = pass_choice.no_gradient_passes
+            num_passes = pass_choice.num_passes
+            check_gradients = pass_choice not in checked_choices
+            schedule_fields = {"num_passes": num_passes, "n_grad": num_gradient_passes, "n_no_grad": no_gradient_passes}
 
-        # Cumulative rank-zero peaks include initialization and optimizer-state allocation.
-        if is_rank0 and str(device).startswith("cuda"):
-            rank0_cuda_max_allocated_mib = torch.cuda.max_memory_allocated(device) / 2**20
-            rank0_cuda_max_reserved_mib = torch.cuda.max_memory_reserved(device) / 2**20
-        else:
-            rank0_cuda_max_allocated_mib = 0.0
-            rank0_cuda_max_reserved_mib = 0.0
-
-        row = metrics.log_step(
-            {
-                "step": step,
-                "wall_s": time.monotonic() - t0,
-                "lr": cur_lr,
-                "grad_norm": float(grad_norm),
-                "num_passes": num_passes,
-                "n_grad": num_gradient_passes,
-                "n_no_grad": no_gradient_passes,
-                "loss": loss_value,
-                "rank0_cuda_max_allocated_mib": rank0_cuda_max_allocated_mib,
-                "rank0_cuda_max_reserved_mib": rank0_cuda_max_reserved_mib,
-            }
-        )
-
-        if is_rank0 and (step == 0 or (step + 1) % args.log_every == 0):
-            log(
-                f"step {step + 1:>5d}/{recipe.steps}: "
-                f"n={num_passes:>3d} (g={num_gradient_passes} ng={no_gradient_passes})  "
-                f"lm={row['loss_rolling']:.4f} "
-                f"lr={cur_lr:.2e} grad={float(grad_norm):.2f} "
-                f"wall={row['wall_s']:.0f}s"
+            cur_lr = set_learning_rate(
+                optimizers,
+                step=step,
+                total_steps=recipe.steps,
+                schedule=lr_schedule,
+                warmup_frac=warmup_frac,
+                floor_frac=recipe.optimizer.minimum_lr_fraction,
             )
 
-        # Save after the update and metrics so resume starts at the next batch.
-        save_this_step = bool(args.save_every and (step + 1) % args.save_every == 0)
-        if save_this_step:
+            def microbatches():
+                nonlocal iterator, epoch
+                for _ in range(local_accumulation_steps):
+                    try:
+                        batch = next(iterator)
+                    except StopIteration:
+                        if stream_revision:
+                            raise RuntimeError("stream ended before training completed") from None
+                        epoch += 1
+                        if sampler is not None:
+                            sampler.set_epoch(epoch)
+                        iterator = _new_loader_iterator(loader)
+                        batch = next(iterator)
+                    yield None if batch is None else batch["input_ids"].to(device=device, non_blocking=True)
+
+            loss_value, grad_norm = training_gradients(
+                model,
+                training_forward,
+                optimizers,
+                microbatches(),
+                recipe,
+                world=world,
+                check_gradients=check_gradients,
+                pass_choice=pass_choice,
+                **(
+                    {
+                        "local_accumulation_steps": local_accumulation_steps,
+                        "accumulation_scale": world / logical_microbatches,
+                    }
+                    if logical_world is not None
+                    else {}
+                ),
+            )
+            if check_gradients:
+                checked_choices.add(pass_choice)
+                if is_rank0:
+                    log("precision/gradient audit PASS")
+            # Never apply an optimizer update to non-finite gradients.
+            gn = float(grad_norm)
+            if not torch.isfinite(grad_norm):
+                n_skipped += 1
+                if is_rank0:
+                    log(f"step {step + 1}: non-finite grad_norm ({gn}); update skipped")
+                metrics.log_raw({"step": step, "skipped": True, "grad_norm": str(gn), **schedule_fields})
+                model.zero_grad(set_to_none=True)
+            else:
+                step_optimizers(optimizers)
+
+                # Cumulative rank-zero peaks include initialization and optimizer-state allocation.
+                if is_rank0 and str(device).startswith("cuda"):
+                    rank0_cuda_max_allocated_mib = torch.cuda.max_memory_allocated(device) / 2**20
+                    rank0_cuda_max_reserved_mib = torch.cuda.max_memory_reserved(device) / 2**20
+                else:
+                    rank0_cuda_max_allocated_mib = 0.0
+                    rank0_cuda_max_reserved_mib = 0.0
+
+                row = metrics.log_step(
+                    {
+                        "step": step,
+                        "wall_s": time.monotonic() - t0,
+                        "lr": cur_lr,
+                        "grad_norm": float(grad_norm),
+                        **schedule_fields,
+                        "step_s": time.monotonic() - step_start,
+                        "loss": loss_value,
+                        "rank0_cuda_max_allocated_mib": rank0_cuda_max_allocated_mib,
+                        "rank0_cuda_max_reserved_mib": rank0_cuda_max_reserved_mib,
+                    }
+                )
+
+                if is_rank0 and (step == 0 or (step + 1) % args.log_every == 0):
+                    log(
+                        f"step {step + 1:>5d}/{recipe.steps}: "
+                        f"n={num_passes:>3d} (g={num_gradient_passes} ng={no_gradient_passes})  "
+                        f"lm={row['loss_rolling']:.4f} "
+                        f"lr={cur_lr:.2e} grad={float(grad_norm):.2f} "
+                        f"wall={row['wall_s']:.0f}s"
+                    )
+
+            # Save after the update and metrics so resume starts at the next batch.
+            # Rank zero owns the clock so every replica enters checkpoint collectives together.
+            periodic_save = is_rank0 and (
+                bool(args.save_every and (step + 1) % args.save_every == 0)
+                or bool(save_every_seconds and time.monotonic() - last_save_time >= save_every_seconds)
+            )
+            requests = torch.tensor([int(stop_requested), int(periodic_save)], device=device)
+            if world > 1:
+                dist.all_reduce(requests, op=dist.ReduceOp.MAX)
+            should_stop, periodic_save = map(bool, requests.tolist())
+            save_this_step = should_stop or periodic_save
+            if save_this_step:
+                _save_training_checkpoint(
+                    step + 1,
+                    write_latest_model=True,
+                )
+                last_full_checkpoint_step = step + 1
+                last_save_time = time.monotonic()
+            if should_stop:
+                break
+
+        if (
+            (args.save_every or save_every_seconds)
+            and completed_steps == recipe.steps
+            and last_full_checkpoint_step != completed_steps
+        ):
+            # The periodic cadence need not divide the training endpoint. Preserve
+            # optimizer/RNG state at the true endpoint so relaunching a completed
+            # run never silently repeats the trailing updates.
             _save_training_checkpoint(
-                step + 1,
-                write_latest_model=True,
+                completed_steps,
+                write_latest_model=False,
             )
-            last_full_checkpoint_step = step + 1
-
-    if args.save_every and completed_steps == recipe.steps and last_full_checkpoint_step != completed_steps:
-        # The periodic cadence need not divide the training endpoint. Preserve
-        # optimizer/RNG state at the true endpoint so relaunching a completed
-        # run never silently repeats the trailing updates.
-        _save_training_checkpoint(
-            completed_steps,
-            write_latest_model=False,
-        )
-
-    metrics.close()
-    if is_rank0:
+    finally:
+        if stream_revision and loader is not None:
+            loader.close()
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+        metrics.close()
+    if is_rank0 and completed_steps < recipe.steps:
+        log(f"paused at step {completed_steps}; model, optimizer and stream position saved")
+    if is_rank0 and completed_steps == recipe.steps:
         final_model_ckpt = results_path / "final"
         save_model_for_eval(final_model_ckpt, step=completed_steps)
         log(
@@ -456,3 +534,5 @@ def train(recipe: TrainingRecipe, args: argparse.Namespace) -> None:
     if world > 1:
         dist.barrier()
         dist.destroy_process_group()
+
+    return 75 if completed_steps < recipe.steps else 0

@@ -20,8 +20,8 @@ class DecoderConfig(PretrainedConfig):
         num_key_value_heads: int = 3,
         head_dim: int = 96,
         max_position_embeddings: int = 4_096,
-        rope_theta: float = 1_000_000.0,
-        rms_norm_eps: float = 1.0e-6,
+        rope_theta: int | float = 1_000_000.0,
+        rms_norm_eps: int | float = 1.0e-6,
         eos_token_id: int = 151_643,
         pad_token_id: int | None = None,
         document_separator_token_id: int | None = None,
@@ -47,10 +47,10 @@ class DecoderConfig(PretrainedConfig):
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
         if head_dim % 2:
             raise ValueError("head_dim must be even for rotary embeddings")
-        if type(rope_theta) is not float or not math.isfinite(rope_theta) or rope_theta <= 0:
-            raise ValueError("rope_theta must be a positive float")
-        if type(rms_norm_eps) is not float or not math.isfinite(rms_norm_eps) or rms_norm_eps <= 0:
-            raise ValueError("rms_norm_eps must be a positive float")
+        if type(rope_theta) not in (int, float) or not math.isfinite(rope_theta) or rope_theta <= 0:
+            raise ValueError("rope_theta must be a positive number")
+        if type(rms_norm_eps) not in (int, float) or not math.isfinite(rms_norm_eps) or rms_norm_eps <= 0:
+            raise ValueError("rms_norm_eps must be a positive number")
         if type(eos_token_id) is not int or not 0 <= eos_token_id < vocab_size:
             raise ValueError("eos_token_id must be an integer inside the vocabulary")
         if pad_token_id is not None and (type(pad_token_id) is not int or not 0 <= pad_token_id < vocab_size):
@@ -72,8 +72,8 @@ class DecoderConfig(PretrainedConfig):
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
         self.max_position_embeddings = max_position_embeddings
-        self.rope_theta = rope_theta
-        self.rms_norm_eps = rms_norm_eps
+        self.rope_theta = float(rope_theta)
+        self.rms_norm_eps = float(rms_norm_eps)
         self.initializer_range = 0.02
         self.hidden_act = "silu"
         self.attention_bias = False

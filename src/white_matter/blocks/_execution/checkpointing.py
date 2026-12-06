@@ -25,7 +25,6 @@ class _OffloadedPackedARCheckpoint(torch.autograd.Function):
         block: WhiteMatterBlock,
         chunk_size: int,
         backward_batch_size: int,
-        split_state_vjp: bool,
         x: torch.Tensor,
         K_initial: torch.Tensor,
         V_initial: torch.Tensor,
@@ -39,7 +38,6 @@ class _OffloadedPackedARCheckpoint(torch.autograd.Function):
         ctx.block = block
         ctx.chunk_size = int(chunk_size)
         ctx.backward_batch_size = int(backward_batch_size)
-        ctx.split_state_vjp = bool(split_state_vjp)
         ctx.parameters = parameters
         ctx.device_type = x.device.type
         ctx.autocast_enabled = torch.is_autocast_enabled(x.device.type)
@@ -89,42 +87,18 @@ class _OffloadedPackedARCheckpoint(torch.autograd.Function):
         grad_K_dummy, grad_V_dummy = torch.zeros_like(K_dummy), torch.zeros_like(V_dummy)
         parameter_grads: list[torch.Tensor | None] = [None] * len(ctx.parameters)
         batch_size = ctx.backward_batch_size if ctx.backward_batch_size > 0 else x.shape[0]
-        joint_chunks = not ctx.split_state_vjp and ctx.chunk_size > 1
 
         # Shard independent rows to bound device-resident K/V adjoints.
         for batch_start in range(0, x.shape[0], batch_size):
             batch = slice(batch_start, min(x.shape[0], batch_start + batch_size))
             grad_K_next = grad_V_next = None
-            # Joint chunks reuse one endpoint transfer, avoiding quadratic PCIe traffic.
-            endpoint = tuple(t[batch].to(x.device) for t in boundary) if joint_chunks else None
             for start in reversed(range(0, x.shape[1], ctx.chunk_size)):
                 end = min(x.shape[1], start + ctx.chunk_size)
-                joint = not ctx.split_state_vjp and end - start > 1
-                length = K_initial.shape[3] + (start if joint else end)
-                if joint:
-                    K_value, V_value = (t[..., :length, :] for t in cast(tuple, endpoint))
-                else:
-                    K_value, V_value = (t[batch, :, :, :length].to(x.device) for t in boundary)
+                length = K_initial.shape[3] + end
+                K_value, V_value = (t[batch, :, :, :length].to(x.device) for t in boundary)
 
-                if joint:
-                    grads = _recompute_vjp(
-                        ctx,
-                        (x[batch, start:end], K_value, V_value, K_dummy[batch], V_dummy[batch]),
-                        (q_pos[batch, start:end], valid_start[batch, start:end], reset_after[batch, start:end]),
-                        (grad_output[batch, start:end], grad_K_next, grad_V_next),
-                        (0, 1, 2, 3, 4),
-                        ctx.parameters,
-                        joint=True,
-                    )
-                    grad_x[batch, start:end] = cast(torch.Tensor, grads[0])
-                    grad_K_next, grad_V_next = grads[1:3]
-                    _accumulate([grad_K_dummy[batch], grad_V_dummy[batch]], grads[3:5])
-                    _accumulate(parameter_grads, grads[5:])
-                    del grads, K_value, V_value
-                    continue
-
-                # Token VJPs need only a view of each exact prefix. Split mode
-                # recomputes V separately after releasing the K/x/parameter graph.
+                # Token VJPs need only a view of each exact prefix, recomputing
+                # V separately after releasing the K/x/parameter graph.
                 for token in reversed(range(start, end)):
                     prefix = K_initial.shape[3] + token
                     slots = torch.arange(prefix, device=x.device).view(1, prefix)
@@ -145,33 +119,29 @@ class _OffloadedPackedARCheckpoint(torch.autograd.Function):
                         None if grad_K_next is None else grad_K_next[..., -1:, :],
                         None if grad_V_next is None else grad_V_next[..., -1:, :],
                     )
-                    wrt = (0, 1, 3) if ctx.split_state_vjp else (0, 1, 2, 3, 4)
-                    grads = _recompute_vjp(ctx, inputs, metadata, adjoints, wrt, ctx.parameters)
+                    grads = _recompute_vjp(ctx, inputs, metadata, adjoints, (0, 1, 3), ctx.parameters)
                     grad_x[batch, token : token + 1] = cast(torch.Tensor, grads[0])
                     grad_K = cast(torch.Tensor, grads[1])
                     if grad_K_next is not None:
                         grad_K.add_(grad_K_next[..., :-1, :])
-                    _accumulate([grad_K_dummy[batch], grad_V_dummy[batch]], grads[3:5])
+                    _accumulate([grad_K_dummy[batch]], grads[3:4])
                     _accumulate(parameter_grads, grads[5:])
-                    grad_V = grads[2]
                     del grads
-                    if ctx.split_state_vjp:
-                        grads = _recompute_vjp(ctx, inputs, metadata, adjoints, (2, 4), ())
-                        grad_V = grads[2]
-                        _accumulate([grad_V_dummy[batch]], grads[4:5])
-                        del grads
+                    grads = _recompute_vjp(ctx, inputs, metadata, adjoints, (2, 4), ())
+                    grad_V = cast(torch.Tensor, grads[2])
+                    _accumulate([grad_V_dummy[batch]], grads[4:5])
+                    del grads
                     if grad_V_next is not None:
-                        cast(torch.Tensor, grad_V).add_(grad_V_next[..., :-1, :])
+                        grad_V.add_(grad_V_next[..., :-1, :])
                     grad_K_next, grad_V_next = grad_K, grad_V
                     del inputs, adjoints, grad_K, grad_V, metadata, slots
                 del K_value, V_value
 
             grad_K_initial[batch] = cast(torch.Tensor, grad_K_next)
             grad_V_initial[batch] = cast(torch.Tensor, grad_V_next)
-            del grad_K_next, grad_V_next, endpoint
+            del grad_K_next, grad_V_next
         ctx.boundary = None
         return (
-            None,
             None,
             None,
             None,
@@ -203,8 +173,6 @@ def _recompute_vjp(
     adjoints: tuple[torch.Tensor | None, ...],
     wrt: tuple[int, ...],
     parameters: tuple[torch.Tensor, ...],
-    *,
-    joint: bool = False,
 ) -> tuple[torch.Tensor | None, ...]:
     """Recompute once; scope releases the graph before the next state VJP.
 
@@ -212,16 +180,11 @@ def _recompute_vjp(
     explicit so replay cannot capture a later token's masks or loop state.
     Only requested leaves require gradients, preserving split mode's memory bound.
     """
-    from .autoregressive import _forward_packed_chunk
-
     with torch.enable_grad():
         inputs = tuple(value.detach().requires_grad_(i in wrt) for i, value in enumerate(values))
         with torch.autocast(ctx.device_type, dtype=ctx.autocast_dtype, enabled=ctx.autocast_enabled):
-            if joint:
-                outputs = _forward_packed_chunk(ctx.block, *inputs, *metadata)
-            else:
-                # Use the instance method to retain the production compile boundary.
-                outputs = ctx.block._packed_autoregressive_step(*inputs, *metadata)
+            # Use the instance method to retain the production compile boundary.
+            outputs = ctx.block._packed_autoregressive_step(*inputs, *metadata)
         grads = torch.autograd.grad(
             outputs,
             tuple(inputs[i] for i in wrt) + parameters,

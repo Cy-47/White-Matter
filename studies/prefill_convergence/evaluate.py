@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from benchmarks._measurement import checkpoint_files, digest, environment, snapshot_source, verify_sources, write_json
+from benchmarks._measurement import digest, environment, write_json
 from evals.execution import execution, score_hidden
 from evals.loading import load_complete_model
 from studies.prefill_convergence.contiguous import forward_contiguous
@@ -115,7 +115,7 @@ def _run(args, parser):
     if args.compile:
         compile_evaluation(model)
     validate_checkpoint(model.config)
-    identity = checkpoint_files(args.model)
+    checkpoint = str(Path(args.model).resolve())
     ids = torch.from_numpy(windows[args.offset : args.offset + args.count].astype(np.int64))
     limits = {
         mode: args.jacobi_passes
@@ -125,21 +125,16 @@ def _run(args, parser):
         else args.cyclic_passes
         for mode in args.modes
     }
-    source = snapshot_source(args.output.parent / "sources")
     result = measure_curves(model, ids, limits=limits, batch_size=args.batch_size, compiled=args.compile)
-    if identity != checkpoint_files(args.model):
-        raise RuntimeError("checkpoint changed during evaluation")
-    verify_sources(source)
     write_json(
         args.output,
         dict(
-            source=source,
             schedules=schedules(limits),
             protocol="prefill_convergence",
             precision="fp32",
             compiled=args.compile,
             model=args.model,
-            checkpoint=identity,
+            checkpoint=checkpoint,
             windows_sha256=meta["sha256"],
             offset=args.offset,
             count=args.count,

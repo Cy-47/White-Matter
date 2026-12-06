@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import importlib
-import json
 import os
 import random
 from collections.abc import Mapping
@@ -114,8 +111,6 @@ def save_training_checkpoint(
     rolling,
     cfg_name,
     seed,
-    training_config_sha256: str,
-    training_source_sha256: str,
     rng_states_by_rank: list[dict[str, Any]] | None = None,
     opt_muon_state: dict[str, Any] | None = None,
     extra: dict[str, Any] | None = None,
@@ -137,8 +132,6 @@ def save_training_checkpoint(
         "rolling": dict(rolling),
         "cfg_name": cfg_name,
         "seed": int(seed),
-        "training_config_sha256": training_config_sha256,
-        "training_source_sha256": training_source_sha256,
     }
     tmp = str(path) + ".tmp"
     torch.save(payload, tmp)
@@ -152,20 +145,6 @@ def load_training_checkpoint(path) -> dict[str, Any]:
     return checkpoint
 
 
-def validate_resume_training_identity(
-    checkpoint: Mapping[str, Any],
-    *,
-    current_config_sha256: str,
-    current_source_sha256: str,
-) -> None:
-    """Require exact config and source matches before restoring trainer state."""
-
-    for kind, current in (("config", current_config_sha256), ("source", current_source_sha256)):
-        saved = checkpoint.get(f"training_{kind}_sha256")
-        if not isinstance(saved, str) or saved != current:
-            raise ValueError(f"resume training {kind} mismatch: checkpoint={saved!r} current={current}")
-
-
 def restore_rng_states(
     checkpoint: dict[str, Any],
     rng: np.random.Generator,
@@ -173,16 +152,24 @@ def restore_rng_states(
     rank: int = 0,
     world_size: int = 1,
     cuda_device: int | None = None,
+    allow_world_size_change: bool = False,
 ) -> None:
-    """Restore the saved rank's RNG streams after checking checkpoint topology."""
+    """Restore rank RNGs, with explicit migration for deterministic training.
+
+    Migration assigns saved rank ``rank % saved_world_size`` to each current
+    rank. The caller must restrict this mode to training with zero dropout and
+    fixed passes. Same-topology resumes always retain their original rank RNGs.
+    """
     if checkpoint.get("rng_state_format") != RANKED_RNG_STATE_FORMAT:
         raise ValueError(f"unsupported checkpoint RNG format {checkpoint.get('rng_state_format')!r}")
     ranked = checkpoint["rng_states_by_rank"]
-    if len(ranked) != world_size:
+    if not isinstance(ranked, list) or not ranked:
+        raise ValueError("checkpoint RNG states must be a non-empty rank list")
+    if len(ranked) != world_size and not allow_world_size_change:
         raise ValueError(f"checkpoint RNG world_size={len(ranked)} does not match current world_size={world_size}")
     if not 0 <= rank < world_size:
         raise ValueError(f"invalid current RNG rank {rank} for world_size={world_size}")
-    state = ranked[rank]
+    state = ranked[rank % len(ranked)]
     rng.bit_generator.state = state["np_rng"]
     np.random.set_state(state["np_global"])  # noqa: NPY002 - restore the checkpointed global RNG.
     random.setstate(state["py_random"])
@@ -192,29 +179,3 @@ def restore_rng_states(
         if cuda_device is None:
             cuda_device = torch.cuda.current_device()
         torch.cuda.set_rng_state(cuda_state, cuda_device)
-
-
-def training_source_sha256(*, model_config: Any | None = None) -> str:
-    import white_matter
-
-    owners = {"white_matter": Path(white_matter.__file__).resolve().parent, "training": Path(__file__).resolve().parent}
-    if model_config is not None:
-        module = importlib.import_module(type(model_config).__module__)
-        module_file = Path(module.__file__).resolve()
-        if not module_file.is_relative_to(owners["white_matter"]):
-            # Study-local model implementations must be part of the resume
-            # identity just as package model implementations are.
-            owners[f"external_model/{model_config.model_type}"] = module_file.parent
-    digest = hashlib.sha256()
-    for owner, directory in sorted(owners.items()):
-        for path in sorted(directory.rglob("*.py")):
-            digest.update(f"{owner}/{path.relative_to(directory).as_posix()}".encode())
-            digest.update(b"\0")
-            digest.update(path.read_bytes())
-            digest.update(b"\0")
-    return digest.hexdigest()
-
-
-def resolved_config_sha256(config: Mapping[str, Any]) -> str:
-    payload = json.dumps(config, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    return hashlib.sha256(payload).hexdigest()

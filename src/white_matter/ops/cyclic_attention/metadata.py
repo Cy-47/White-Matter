@@ -38,15 +38,17 @@ def prepare_cyclic_attention_metadata(
     for ids in (query_document_ids, key_document_ids):
         if ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("segment IDs must be int32 or int64")
-        if ids.dtype == torch.int64 and bool((ids > torch.iinfo(torch.int32).max).any()):
-            raise ValueError("segment IDs must fit int32 (maximum 2147483647)")
-        if bool((ids[:, 1:] < ids[:, :-1]).any()):
-            raise ValueError("segment IDs must be nondecreasing within each row")
+        if not ids.is_cuda:
+            if ids.dtype == torch.int64 and bool((ids > torch.iinfo(torch.int32).max).any()):
+                raise ValueError("segment IDs must fit int32 (maximum 2147483647)")
+            if bool((ids[:, 1:] < ids[:, :-1]).any()):
+                raise ValueError("segment IDs must be nondecreasing within each row")
     offset = int(use_dummy_token)
-    if bool((query_document_ids < 0).any()) or bool((key_document_ids[:, offset:] < 0).any()):
-        raise ValueError("only the leading key dummy may have a negative segment ID")
-    if use_dummy_token and not bool((key_document_ids[:, 0] == -1).all()):
-        raise ValueError("document attention requires a leading dummy key with segment ID -1")
+    if not query_document_ids.is_cuda:
+        if bool((query_document_ids < 0).any()) or bool((key_document_ids[:, offset:] < 0).any()):
+            raise ValueError("only the leading key dummy may have a negative segment ID")
+        if use_dummy_token and not bool((key_document_ids[:, 0] == -1).all()):
+            raise ValueError("document attention requires a leading dummy key with segment ID -1")
     q = query_document_ids.to(torch.int32).contiguous()
     k = key_document_ids.to(torch.int32).contiguous()
     start = torch.searchsorted(k, q).to(torch.int32)

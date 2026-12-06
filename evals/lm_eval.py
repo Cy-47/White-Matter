@@ -15,10 +15,10 @@ from lm_eval.api.model import TemplateLM
 from lm_eval.models.utils import Collator, normalize_gen_kwargs
 from transformers import AutoTokenizer, PreTrainedModel, StopStringCriteria
 
-from benchmarks._measurement import checkpoint_files
 from evals.loading import load_complete_model
 from evals.paper import PAPER_TASKS
 from evals.scoring import score_tokens
+from evals.static_generation import StaticGeneration, supports_static_generation
 from training.compile import compile_evaluation
 from training.precision import attention_kernel_context
 from white_matter.compilation import add_compile_argument, execution_policy
@@ -81,6 +81,8 @@ class WhiteMatterHarnessLM(TemplateLM):
     ) -> None:
         super().__init__()
         self.model = model.eval()
+        self.static_generation = None
+        self._compile_generation = getattr(model, "_compiled_call_impl", None) is not None
         self.tokenizer = tokenizer
         self._device = next(model.parameters()).device
         self.batch_size = int(batch_size)
@@ -266,8 +268,19 @@ class WhiteMatterHarnessLM(TemplateLM):
                     *options.get("stopping_criteria", []),
                     _ContinuationStopStrings(self.tokenizer, stops, width),
                 ]
-            with attention_kernel_context(str(self._device)), model_autocast_context(str(self._device)):
-                output = self.model.generate(ids, attention_mask=mask, num_passes=self.num_passes, **options)
+            optimized = self._compile_generation and supports_static_generation(self.model.config)
+            if optimized and self.static_generation is None:
+                self.static_generation = StaticGeneration(
+                    self.model,
+                    batch_size=self.batch_size,
+                    capacity=self.max_length,
+                )
+            with (
+                attention_kernel_context(str(self._device)),
+                model_autocast_context(str(self._device)),
+            ):
+                generate = self.static_generation.generate if optimized else self.model.generate
+                output = generate(ids, attention_mask=mask, num_passes=self.num_passes, **options)
             for row, (context, original_options) in zip(output[:, width:], batch, strict=True):
                 text = self.tok_decode(row.tolist())
                 for stop in stops:
@@ -281,7 +294,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the paper's zero-shot lm-eval suite.")
     parser.add_argument("--model", required=True, help="HF checkpoint directory or Hub ID.")
     parser.add_argument("--tokenizer", default="Qwen/Qwen3-0.6B-Base")
-    parser.add_argument("--output", type=Path, required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--output", type=Path)
+    output.add_argument("--output-dir", type=Path, help="Save and resume each task while reusing one model.")
     parser.add_argument("--tasks", nargs="+", default=PAPER_TASKS)
     parser.add_argument("--include-path", type=Path, help="Directory of additional lm-eval task YAMLs.")
     parser.add_argument("--limit", type=int, help="Examples per task, for smoke tests only.")
@@ -337,40 +352,76 @@ def _run(args, parser):
         from lm_eval.tasks import TaskManager
 
         task_manager = TaskManager(include_path=str(args.include_path))
-    result = simple_evaluate(
-        model=harness_model,
-        tasks=args.tasks,
-        num_fewshot=args.num_fewshot,
-        limit=args.limit,
-        task_manager=task_manager,
-        log_samples=args.log_samples,
-        cache_requests=False,
-        samples={args.tasks[0]: list(range(*args.sample_range))} if args.sample_range is not None else None,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
-        json.dumps(
-            {
-                "model": args.model,
-                "compiled": args.compile,
-                "tasks": args.tasks,
-                "limit": args.limit,
-                "checkpoint": checkpoint_files(args.model) if Path(args.model).is_dir() else None,
-                "model_config": model.config.to_dict(),
-                "n_samples": result.get("n-samples", {}),
-                "num_fewshot": args.num_fewshot,
-                "max_length": harness_model.max_length,
-                "results": result["results"],
-                "harness": harness_provenance(),
-                "task_versions": result.get("versions", {}),
-                "task_configs": result.get("configs", {}),
-                **({"sample_range": args.sample_range} if args.sample_range is not None else {}),
-                **({"samples": result["samples"]} if args.log_samples else {}),
-            },
-            indent=2,
-            default=str,
+    metadata = {
+        "model": args.model,
+        "compiled": args.compile,
+        "generation_cache": "static"
+        if args.compile and supports_static_generation(model.config)
+        else ("none" if model.config.model_type == "fusedkv" else "dynamic"),
+        "limit": args.limit,
+        "model_config": model.config.to_dict(),
+        "num_fewshot": args.num_fewshot,
+        "max_length": harness_model.max_length,
+        "batch_size": args.batch_size,
+        "tokenizer": args.tokenizer,
+        "harness": harness_provenance(),
+        "include_path": str(args.include_path) if args.include_path is not None else None,
+        "log_samples": args.log_samples,
+        **({"sample_range": args.sample_range} if args.sample_range is not None else {}),
+    }
+    task_groups = [[task] for task in args.tasks] if args.output_dir is not None else [args.tasks]
+    for tasks in task_groups:
+        destination = (
+            args.output_dir / f"lm_eval_{tasks[0]}_bs{args.batch_size}.json"
+            if args.output_dir is not None
+            else args.output
         )
-    )
+        expected = {**metadata, "tasks": tasks}
+        if args.output_dir is not None and destination.exists():
+            _validate_completed(destination, expected)
+            print(f"Skipping completed task {tasks[0]}: {destination}", flush=True)
+            continue
+        print(f"Evaluating {', '.join(tasks)} with batch size {args.batch_size}", flush=True)
+        result = simple_evaluate(
+            model=harness_model,
+            tasks=tasks,
+            num_fewshot=args.num_fewshot,
+            limit=args.limit,
+            task_manager=task_manager,
+            log_samples=args.log_samples,
+            cache_requests=False,
+            samples={tasks[0]: list(range(*args.sample_range))} if args.sample_range is not None else None,
+        )
+        payload = {
+            **expected,
+            "n_samples": result.get("n-samples", {}),
+            "results": result["results"],
+            "task_versions": result.get("versions", {}),
+            "task_configs": result.get("configs", {}),
+            **({"samples": result["samples"]} if args.log_samples else {}),
+        }
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pending = destination.with_suffix(destination.suffix + ".pending")
+        pending.write_text(json.dumps(payload, indent=2, default=str))
+        pending.replace(destination)
+        print(f"Saved {destination}", flush=True)
+
+
+def _validate_completed(path: Path, expected: dict) -> None:
+    """Reject incompatible results instead of silently mixing evaluation protocols."""
+    saved = json.loads(path.read_text())
+    expected = json.loads(json.dumps(expected, default=str))
+    for key, value in expected.items():
+        if key == "generation_cache" and not any(
+            config.get("output_type") == "generate_until" for config in saved.get("task_configs", {}).values()
+        ):
+            continue
+        if saved.get(key) != value:
+            raise ValueError(f"Cannot resume {path}: {key} differs from this evaluation")
+    if not saved.get("results") or (expected["log_samples"] and "samples" not in saved):
+        raise ValueError(f"Cannot resume incomplete result {path}")
+    if saved.get("sample_range") != expected.get("sample_range"):
+        raise ValueError(f"Cannot resume {path}: sample_range differs from this evaluation")
 
 
 if __name__ == "__main__":

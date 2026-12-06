@@ -17,7 +17,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from benchmarks._measurement import checkpoint_files
 from evals.execution import score_hidden
 from evals.loading import load_complete_model
 from training.compile import compile_evaluation
@@ -60,10 +59,10 @@ def main() -> None:
     add_compile_argument(parser)
     args = parser.parse_args()
     with execution_policy(args.compile):
-        _run(args, parser)
+        _run(args)
 
 
-def _run(args, parser):
+def _run(args):
     if min(args.batch_size, args.ce_chunk, args.sequence_length) < 1 or args.offset < 0 or args.n_eval < 0:
         raise ValueError("batch, CE chunk, sequence length must be positive; offset and n-eval nonnegative")
     if args.output.exists():
@@ -136,7 +135,6 @@ def _run(args, parser):
 
     result = {
         "compiled": args.compile,
-        "checkpoint": checkpoint_files(str(args.model)),
         "model_config": model.config.to_dict(),
         "model": str(args.model),
         "mode": args.mode,
@@ -148,8 +146,7 @@ def _run(args, parser):
         "sequences": stop - args.offset,
         "sequence_length": args.sequence_length,
         "tokens": total_tokens,
-        "batch_size_requested": args.batch_size,
-        "batch_size_final": batch_size,
+        "batch_size": args.batch_size,
         "ce_chunk": args.ce_chunk,
         "cross_entropy_sum": total_ce,
         "cross_entropy": total_ce / total_tokens,

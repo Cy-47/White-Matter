@@ -385,7 +385,7 @@ def set_learning_rate(
     active_optimizers = (optimizers.adamw,) if optimizers.muon is None else (optimizers.adamw, optimizers.muon)
     for optimizer in active_optimizers:
         for group in optimizer.param_groups:
-            group["lr"] = current_lr
+            group["lr"] = current_lr * float(group.get("lr_multiplier", 1.0))
     return current_lr
 
 

@@ -26,7 +26,7 @@ def load_analysis_recipe(path):
         original.model.use_dummy_token = False
         original.model.include_top_output = original.model.model_type != "white_matter_depth_causal"
     recipe = load_recipe(path)
-    if recipe.sha256 != original.sha256:
+    if recipe != original:
         raise ValueError("analysis recipe differs from the matched no-dummy/L+1 protocol")
     return recipe
 
@@ -49,7 +49,7 @@ def main():
     args = parse_args()
     recipe = load_analysis_recipe(args.recipe)
     validate_cache(args.data_dir)
-    train(recipe, args)
+    raise SystemExit(train(recipe, args))
 
 
 if __name__ == "__main__":

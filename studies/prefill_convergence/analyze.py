@@ -111,8 +111,8 @@ def merge_timings(shards):
     )
     rows, specs = {}, {}
     for shard in shards:
-        if any(shard[key] != first[key] for key in identity) or shard["source"]["sha256"] != first["source"]["sha256"]:
-            raise ValueError("timing shards have different protocols or source identities")
+        if any(shard[key] != first[key] for key in identity):
+            raise ValueError("timing shards have different protocols or identities")
         if any(shard["environment"][key] != first["environment"][key] for key in ("gpu", "torch", "cuda", "packages")):
             raise ValueError("timing shards have different hardware or software")
         if not shard["rows"] or rows.keys() & shard["rows"].keys():

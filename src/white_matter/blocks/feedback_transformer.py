@@ -6,6 +6,7 @@ from typing import cast
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from white_matter._typing import eager_loop
 from white_matter.modules.rotary import RotaryEmbedding, rotate_half
@@ -93,24 +94,58 @@ class FeedbackTransformerBlock(nn.Module):
         *,
         document_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        checkpoint_chunk_size: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Differentiable token sweep using a functional, growing prefix."""
         if x.ndim != 3 or x.shape[1] < 1:
             raise ValueError("expected nonempty (B,T,D) inputs")
         if attention_mask is not None and not bool(attention_mask.all()):
             raise NotImplementedError("feedback reference currently requires unpadded inputs")
-        keys = values = None
-        outputs = []
+        if checkpoint_chunk_size < 0:
+            raise ValueError("checkpoint_chunk_size must be non-negative")
         positions = torch.arange(x.shape[1], device=x.device).expand(x.shape[0], -1)
         if document_ids is not None:
             from white_matter.modules.documents import document_position_ids
 
             positions = document_position_ids(document_ids)
+        if not checkpoint_chunk_size or not torch.is_grad_enabled():
+            return self._forward_chunk(x, None, None, positions, document_ids, 0)
+        keys = values = None
+        outputs = []
+        for start in range(0, x.shape[1], checkpoint_chunk_size):
+            end = min(start + checkpoint_chunk_size, x.shape[1])
+            output, keys, values = checkpoint(
+                self._forward_chunk,
+                x[:, start:end],
+                keys,
+                values,
+                positions[:, start:end],
+                document_ids,
+                start,
+                use_reentrant=False,
+            )
+            outputs.append(output)
+        assert keys is not None
+        assert values is not None
+        return torch.cat(outputs, dim=1), keys, values
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        keys: torch.Tensor | None,
+        values: torch.Tensor | None,
+        positions: torch.Tensor,
+        document_ids: torch.Tensor | None,
+        prefix_length: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Keep the incoming prefix differentiable across checkpoint boundaries."""
+        outputs = []
         for t in range(x.shape[1]):
             mask = None
-            if document_ids is not None and t:
-                keep = document_ids[:, :t] == document_ids[:, t : t + 1]
-                mask = x.new_zeros((x.shape[0], 1, 1, t)).masked_fill(~keep[:, None, None], float("-inf"))
+            position = prefix_length + t
+            if document_ids is not None and position:
+                keep = document_ids[:, :position] == document_ids[:, position : position + 1]
+                mask = x.new_zeros((x.shape[0], 1, 1, position)).masked_fill(~keep[:, None, None], float("-inf"))
             out, key, value = self.token_step(
                 x[:, t : t + 1],
                 keys,

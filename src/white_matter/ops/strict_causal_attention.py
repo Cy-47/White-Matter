@@ -44,15 +44,30 @@ class StrictCausalMetadata:
     max_queries: int
     max_keys: int
     key_extent: int
-    segments: tuple[tuple[int, int, int, int], ...] = ()
+    _segments: tuple[tuple[int, int, int, int], ...] | None = None
 
     def __post_init__(self) -> None:
-        if not self.segments and self.cu_queries.numel() > 1:
-            queries = self.cu_queries.tolist()
-            keys = self.cu_keys.tolist()
-            object.__setattr__(
-                self, "segments", tuple(zip(queries[:-1], queries[1:], keys[:-1], keys[1:], strict=True))
-            )
+        if self._segments is None and not self.cu_queries.is_cuda:
+            if self.cu_queries.numel() > 1:
+                queries = self.cu_queries.tolist()
+                keys = self.cu_keys.tolist()
+                segments = tuple(zip(queries[:-1], queries[1:], keys[:-1], keys[1:], strict=True))
+            else:
+                segments = ()
+            object.__setattr__(self, "_segments", segments)
+
+    @property
+    def segments(self) -> tuple[tuple[int, int, int, int], ...]:
+        segments = self._segments
+        if segments is None:
+            if self.cu_queries.numel() > 1:
+                queries = self.cu_queries.tolist()
+                keys = self.cu_keys.tolist()
+                segments = tuple(zip(queries[:-1], queries[1:], keys[:-1], keys[1:], strict=True))
+            else:
+                segments = ()
+            object.__setattr__(self, "_segments", segments)
+        return segments
 
     def with_key_extent(self, key_extent: int) -> StrictCausalMetadata:
         """Address the same key slots in storage with a different row width."""
@@ -68,7 +83,7 @@ class StrictCausalMetadata:
             self.max_queries,
             self.max_keys,
             key_extent,
-            self.segments,
+            self._segments,
         )
 
 
@@ -91,7 +106,7 @@ def prepare_strict_causal_metadata(
     device = document_ids.device
     start = torch.as_tensor(query_start, device=device, dtype=torch.long).expand(batch)
     positions = start[:, None] + torch.arange(query_length, device=device)
-    if bool(((positions < 0) | (positions >= extent)).any()):
+    if not document_ids.is_cuda and bool(((positions < 0) | (positions >= extent)).any()):
         raise ValueError("document_ids must label every query position")
     slots = torch.arange(extent, device=device).expand(batch, extent)
     present = document_ids >= 0
@@ -261,7 +276,6 @@ def strict_causal_attention(
                 num_splits=num_splits,
                 static_cache=static_cache,
             )
-    if use_flash:
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             return _accelerated_attention(
                 query,

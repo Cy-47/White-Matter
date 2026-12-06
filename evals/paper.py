@@ -60,11 +60,11 @@ def downstream_metrics(payloads):
             raise ValueError("paper tables require complete evaluation splits")
         if payload.get("num_fewshot") != 0 or payload.get("max_length") != 1024:
             raise ValueError("paper tables require zero-shot context 1024")
-        current = (payload.get("checkpoint"), payload.get("model_config"), payload.get("harness"))
+        current = (payload.get("model"), payload.get("model_config"), payload.get("harness"))
         if not all(current):
-            raise ValueError("missing checkpoint/configuration/harness provenance")
+            raise ValueError("missing model/configuration/harness provenance")
         if identity is not None and current != identity:
-            raise ValueError("downstream artifacts have different checkpoints or protocols")
+            raise ValueError("downstream artifacts have different models or protocols")
         identity = current
         for task, result in payload["results"].items():
             if task in results and result != results[task]:
@@ -114,13 +114,10 @@ def collect(root, *, recipe_dir=RECIPE_DIR):
         if not paths:
             raise ValueError(f"{name}: missing downstream artifacts")
         scores, identity = downstream_metrics([json.loads(p.read_text()) for p in paths])
-        if heldout.get("checkpoint") != identity[0]:
-            raise ValueError(f"{name}: held-out and downstream checkpoints differ")
-        from benchmarks._measurement import checkpoint_files
+        if heldout.get("model") != identity[0]:
+            raise ValueError(f"{name}: held-out and downstream models differ")
         from training.recipes import load_recipe
 
-        if checkpoint_files(str(directory / "final")) != identity[0]:
-            raise ValueError(f"{name}: final checkpoint differs from evaluated weights")
         if harness is not None and identity[2] != harness:
             raise ValueError("models were evaluated with different harness revisions")
         harness = identity[2]
@@ -160,7 +157,7 @@ def collect(root, *, recipe_dir=RECIPE_DIR):
         if config.model_type in {"white_matter", "lckv"}:
             ar = json.loads((directory / "heldout_ar.json").read_text())
             if (
-                ar.get("checkpoint") != identity[0]
+                ar.get("model") != identity[0]
                 or ar.get("mode") != "ar"
                 or ar.get("sequences") != 5000
                 or ar.get("tokens") != 5000 * 2047

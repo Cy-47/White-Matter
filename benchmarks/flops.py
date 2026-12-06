@@ -8,8 +8,9 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import AutoModelForCausalLM
 
 from benchmarks._flop_counter import make_counter, single_pass_formula
-from benchmarks._measurement import digest, environment, snapshot_source, verify_sources, write_json
+from benchmarks._measurement import environment, write_json
 from training.recipes import load_recipe
+from training.schedules import PassSampler
 from white_matter.compilation import execution_policy
 from white_matter.models import register_models
 from white_matter.models.cache import DecoderCache
@@ -64,10 +65,39 @@ def seed_cache(decoder, config, context, device):
     return cache
 
 
-def measure(recipe, *, length=2048, context=2048, attention_backend="sdpa"):
+def measure(recipe, *, length=2048, context=2048, attention_backend="sdpa", pass_choice=None):
     if not torch.cuda.is_available():
         raise RuntimeError("FLOP measurement requires CUDA and the production attention backends")
+    if recipe.pass_mixture is not None and pass_choice is None:
+        measured = []
+        for choice in recipe.pass_mixture.choices:
+            values = measure(
+                recipe, length=length, context=context, attention_backend=attention_backend, pass_choice=choice
+            )
+            measured.append(
+                {
+                    "no_gradient_passes": choice.no_gradient_passes,
+                    "gradient_passes": choice.gradient_passes,
+                    "probability": choice.count / recipe.pass_mixture.block_size,
+                    "train": values["train"],
+                }
+            )
+        result = dict(values)
+        per_op = {}
+        for row in measured:
+            for op, count in row["train"]["per_op"].items():
+                per_op[op] = per_op.get(op, 0) + row["probability"] * count
+        total = sum(per_op.values())
+        result["train"] = {
+            "flops": total,
+            "tokens": length,
+            "flops_per_token": total / length,
+            "per_op": per_op,
+            "components": measured,
+        }
+        return result
     config = recipe.model
+    pass_choice = pass_choice or PassSampler(recipe).at(0)
     config._attn_implementation = attention_backend
     config.document_separator_token_id = None
     if config.model_type in {"white_matter", "lckv"}:
@@ -97,9 +127,7 @@ def measure(recipe, *, length=2048, context=2048, attention_backend="sdpa"):
                 torch.set_grad_enabled(regime == "train"),
             ):
                 if regime == "train":
-                    out = decoder(
-                        x, num_passes=getattr(config, "num_passes", 1), num_gradient_passes=recipe.gradient_passes or 1
-                    )
+                    out = decoder(x, num_passes=pass_choice.num_passes, num_gradient_passes=pass_choice.gradient_passes)
                     out.sum().backward()
                 elif config.model_type == "fusedkv":
                     fused_generation(
@@ -145,14 +173,12 @@ def main():
     if min(args.sequence_length, args.context) < 1:
         parser.error("length and context must be positive")
     register_models()
-    source = snapshot_source(args.output.parent / "sources")
     rows = {}
     for path in args.recipes:
         recipe = load_recipe(path)
         if recipe.name in rows:
             raise ValueError("duplicate recipe name")
         rows[recipe.name] = {
-            "recipe_sha256": digest(path),
             "regimes": measure(
                 recipe,
                 length=args.sequence_length,
@@ -167,11 +193,9 @@ def main():
                 values["relative_to_vanilla"] = (
                     values["flops_per_token"] / baseline["regimes"][regime]["flops_per_token"]
                 )
-    verify_sources(source)
     write_json(
         args.output,
         {
-            "source": source,
             "protocol": "paper_flops",
             "attention_backend": args.attention_backend,
             "sequence_length": args.sequence_length,

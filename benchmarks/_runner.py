@@ -10,22 +10,14 @@ import sys
 from pathlib import Path
 
 from benchmarks._measurement import (
-    checkpoint_files,
     create_run,
-    digest,
     finish_run,
     fits_memory,
     record_case,
-    verify_sources,
     write_json,
 )
 from benchmarks.report import summarize_run
 from white_matter.compilation import execution_policy, warn_eager
-
-
-def input_files(model):
-    path = Path(model)
-    return {path.name: digest(path)} if path.is_file() else checkpoint_files(model)
 
 
 def worker_command(module, path, world_size):
@@ -91,14 +83,6 @@ def validate_run(parser, args):
 
 def run_worker(path: Path, benchmark) -> None:
     case = json.loads(path.read_text())
-    run = json.loads((path.parent.parent / "run.json").read_text())
-    model = case["workload"]["model"]
-
-    def verify():
-        verify_sources(run["source"])
-        if input_files(model) != run["checkpoints"][model]:
-            raise RuntimeError("checkpoint changed since run creation")
-
     rank = int(os.environ.get("RANK", "0"))
     distributed = case["workload"].get("world_size", 1) > 1
     destination = path.parent / "ranks" / f"{path.stem}.rank{rank}.json" if distributed else path
@@ -107,7 +91,7 @@ def run_worker(path: Path, benchmark) -> None:
         with execution_policy(case["workload"].get("compiled", True)):
             return benchmark(argparse.Namespace(**case["workload"]))
 
-    record_case(destination, case, execute, verify)
+    record_case(destination, case, execute)
     if case["status"] == "failed" or (distributed and case["status"] == "cuda_oom"):
         raise SystemExit(1)
     if distributed and rank == 0:
@@ -116,17 +100,14 @@ def run_worker(path: Path, benchmark) -> None:
 
 def run_sweep(args, *, kind, module, workload_keys, metadata):
     args.models = [str(Path(model).resolve()) for model in args.models]
-    checkpoints = {model: input_files(model) for model in args.models}
     protocol = {k: v for k, v in vars(args).items() if k not in {"output", "worker"}}
     protocol.update(metadata, memory_window="steady_state", setup_memory_budget=False)
-    directory = create_run(args.output, kind + ("-profile" if args.profile else ""), protocol, checkpoints)
+    directory = create_run(args.output, kind + ("-profile" if args.profile else ""), protocol)
     for index, model in enumerate(args.models):
         if Path(model).is_file():
             target = directory / "recipes" / f"{index}-{Path(model).name}"
             target.parent.mkdir(exist_ok=True)
             shutil.copyfile(model, target)
-            if input_files(model) != checkpoints[model] or digest(target) != next(iter(checkpoints[model].values())):
-                raise RuntimeError("recipe changed while archiving")
     print(directory, flush=True)
     measured = {}
 

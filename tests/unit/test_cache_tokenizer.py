@@ -1,5 +1,6 @@
 """Exercise real tokenizer backends without downloading model artifacts."""
 
+import hashlib
 import json
 import sys
 from types import SimpleNamespace
@@ -111,9 +112,7 @@ def test_hf_tokenizer_forwards_revision(monkeypatch, revision):
 def test_saved_tokenizer_builds_uint16_source_order_cache(tmp_path, monkeypatch):
     tokenizers = pytest.importorskip("tokenizers")
     transformers = pytest.importorskip("transformers")
-    raw = tokenizers.Tokenizer(
-        tokenizers.models.WordLevel({"<eos>": 0, "<unk>": 1, "a": 2, "b": 3}, unk_token="<unk>")
-    )
+    raw = tokenizers.Tokenizer(tokenizers.models.WordLevel({"<eos>": 0, "<unk>": 1, "a": 2, "b": 3}, unk_token="<unk>"))
     raw.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
     tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=raw, eos_token="<eos>", unk_token="<unk>")
     tokenizer_path = tmp_path / "tokenizer"
@@ -121,8 +120,14 @@ def test_saved_tokenizer_builds_uint16_source_order_cache(tmp_path, monkeypatch)
 
     documents = [{"text": "a b a"}, {"text": "b a b b"}, {"text": "a b b a"}]
     monkeypatch.setitem(sys.modules, "datasets", SimpleNamespace(load_dataset=lambda *args, **kwargs: iter(documents)))
-    for name, value in {"SEQUENCE_LENGTH": 4, "TEXT_BATCH_SIZE": 2, "MIN_TEXT_CHARS": 1,
-                        "N_TRAIN": 1, "N_VAL": 1, "N_TEST": 1}.items():
+    for name, value in {
+        "SEQUENCE_LENGTH": 4,
+        "TEXT_BATCH_SIZE": 2,
+        "MIN_TEXT_CHARS": 1,
+        "N_TRAIN": 1,
+        "N_VAL": 1,
+        "N_TEST": 1,
+    }.items():
         monkeypatch.setattr(builder, name, value)
     output = tmp_path / "cache"
     builder.main(["--tokenizer", str(tokenizer_path), "--output", str(output)])
@@ -137,4 +142,7 @@ def test_saved_tokenizer_builds_uint16_source_order_cache(tmp_path, monkeypatch)
     assert meta["tokenizer"]["backend"] == "hf"
     assert meta["tokenizer"]["vocab_size"] == 4
     assert meta["tokenizer"]["eos_id"] == 0
-    assert "tokenizer_sha256" not in meta["tokenizer"]
+    assert (
+        meta["tokenizer"]["tokenizer_sha256"]
+        == hashlib.sha256((tokenizer_path / "tokenizer.json").read_bytes()).hexdigest()
+    )

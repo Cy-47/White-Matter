@@ -130,7 +130,7 @@ def test_timing_shards_merge_disjoint_cases_and_reject_mismatches():
 
     base = {
         "protocol": "prefill_convergence",
-        "checkpoint": {},
+        "checkpoint": "/models/ckpt",
         "windows_sha256": "same",
         "sequence_length": 2048,
         "batch_size": 64,
@@ -141,7 +141,6 @@ def test_timing_shards_merge_disjoint_cases_and_reject_mismatches():
         "repetitions": 30,
         "ar_repetitions": 10,
         "contiguous_backend": "flash_attention_2",
-        "source": {"sha256": "same"},
         "environment": {"gpu": "A6000", "torch": "same", "cuda": "same", "packages": {}},
     }
     shards = [

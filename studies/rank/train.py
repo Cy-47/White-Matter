@@ -15,7 +15,7 @@ def main() -> None:
     recipe = load_recipe(args.recipe)
     validate_recipe(recipe, args.recipe)
     validate_paper_cache(args.data_dir)
-    train(recipe, args)
+    raise SystemExit(train(recipe, args))
 
 
 if __name__ == "__main__":

@@ -17,7 +17,6 @@ from white_matter.ops import (
     CyclicAttentionMetadata,
     StrictCausalMetadata,
     cyclic_attention,
-    prepare_strict_causal_metadata,
     strict_causal_attention,
 )
 
@@ -36,7 +35,6 @@ class FeedbackAttention(Protocol):
         value_states: torch.Tensor,  # Same layout as key_states; keys already include norm/RoPE.
         q_position_embeddings: tuple[torch.Tensor, torch.Tensor],
         decode_key_mask: torch.Tensor | None = None,
-        document_ids: torch.Tensor | None = None,
         metadata: CyclicAttentionMetadata | StrictCausalMetadata | None = None,
         *,
         query_stride: int | None = None,
@@ -90,7 +88,6 @@ class WhiteMatterAttention(nn.Module):
         value_states: torch.Tensor,  # Same layout as key_states; keys already include norm/RoPE.
         q_position_embeddings: tuple[torch.Tensor, torch.Tensor],
         decode_key_mask: torch.Tensor | None = None,
-        document_ids: torch.Tensor | None = None,
         metadata: CyclicAttentionMetadata | StrictCausalMetadata | None = None,
         *,
         query_stride: int | None = None,
@@ -110,7 +107,7 @@ class WhiteMatterAttention(nn.Module):
         q_cos, q_sin = q_position_embeddings
         query_states = query_states * q_cos.unsqueeze(1) + rotate_half(query_states) * q_sin.unsqueeze(1)
         # Persistent KV already has the attention dtype; avoid copying the prefix.
-        if query_stride is None and cache_seqlens is None and not jacobi:
+        if query_stride is None and cache_seqlens is None and not jacobi and not committed_prefix:
             key_states, value_states = key_states.to(query_states.dtype), value_states.to(query_states.dtype)
         strict_backend: Literal["auto", "reference"] = (
             "reference"
@@ -144,10 +141,8 @@ class WhiteMatterAttention(nn.Module):
                 num_splits=self.num_splits,
                 static_cache=static_cache,
             ).to(projection_dtype)
-        elif self.strict_causal and not (committed_prefix or cache_seqlens is not None or decode_key_mask is not None):
+        elif self.strict_causal:
             schedule = metadata if isinstance(metadata, StrictCausalMetadata) else None
-            if schedule is None and document_ids is not None:
-                schedule = prepare_strict_causal_metadata(document_ids, query_states.shape[-2])
             output = strict_causal_attention(
                 query_states,
                 key_states,
@@ -156,9 +151,7 @@ class WhiteMatterAttention(nn.Module):
                 softmax_scale=self.scaling,
                 backend=strict_backend,
             )
-        elif not self.strict_causal and (
-            query_stride is not None or (metadata is not None and decode_key_mask is None)
-        ):
+        elif query_stride is not None or (metadata is not None and decode_key_mask is None):
             # Cyclic and depth-causal readers use explicit dummy-shifted bounds.
             backend: Literal["tilelang", "reference"] = (
                 "tilelang"
@@ -183,7 +176,6 @@ class WhiteMatterAttention(nn.Module):
                 .transpose(1, 2)
             )
         else:
-            # Strict-causal sequential readers receive only committed past keys.
             output = attention_forward(
                 query_states,
                 key_states,
@@ -191,8 +183,8 @@ class WhiteMatterAttention(nn.Module):
                 attention_mask=decode_key_mask,
                 scaling=self.scaling,
                 implementation="sdpa" if decode_key_mask is not None else self.attention_implementation,
-                is_causal=not self.strict_causal and decode_key_mask is None,
-                cache_seqlens=None if self.strict_causal and decode_key_mask is not None else cache_seqlens,
+                is_causal=decode_key_mask is None,
+                cache_seqlens=cache_seqlens,
                 num_splits=self.num_splits,
                 static_cache=static_cache,
             )

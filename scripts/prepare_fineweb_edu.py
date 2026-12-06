@@ -7,6 +7,7 @@ The default packs the source continuously in dataset order.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -229,9 +230,12 @@ def main(argv=None):
     tokenizer_info = tokenizer_metadata(args.tokenizer_backend)
     if tokenizer_path is not None:
         vocab = metadata_tokenizer.get_vocab()
-        if 0 <= min(min(vocab.values()), eos_id) and max(max(vocab.values()), eos_id) <= np.iinfo(np.uint16).max:
+        if min(min(vocab.values()), eos_id) >= 0 and max(max(vocab.values()), eos_id) <= np.iinfo(np.uint16).max:
             dtype = np.dtype(np.uint16)
         tokenizer_info.update(vocab_size=len(vocab), eos_id=eos_id)
+        tokenizer_json = tokenizer_path / "tokenizer.json"
+        if tokenizer_json.is_file():
+            tokenizer_info["tokenizer_sha256"] = hashlib.sha256(tokenizer_json.read_bytes()).hexdigest()
 
     n_total = N_TRAIN + N_VAL + N_TEST
     num_partitions = NUM_PARTITIONS

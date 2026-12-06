@@ -131,6 +131,12 @@ and pass the matching cache via `--data-dir`. Set
 separator. For 16K, set `model.vocab_size: 16384` and point to the 16K
 tokenizer and cache.
 
+Training saves a resume checkpoint every 45 minutes, at the next completed
+update. It also saves on preemption and at completion. Use
+`--save-every-seconds 1800` for a 30-minute interval, or `--save-every N` for
+an explicit update interval. Each periodic save replaces `ckpt_full.pt` and
+the `latest/` model export.
+
 ## Legacy checkpoint conversion
 
 Training in this repository exports Hugging Face checkpoints directly. For a

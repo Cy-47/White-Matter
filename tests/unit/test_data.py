@@ -1,11 +1,12 @@
 """Cache partitions and packing preserve the physical token order."""
 
+import hashlib
 import json
 
 import pytest
 
 from scripts._packing import Packer
-from training.data import split_row_indices
+from training.data import split_row_indices, verify_cache_tokenizer
 
 
 @pytest.mark.parametrize("sizes", [(4, 2, 3), (0, 2, 0)])
@@ -29,3 +30,18 @@ def test_packer_preserves_eos_and_partial_row_across_flushes():
     assert packer.take_rows().tolist() == [[1, 2, 99, 3], [4, 5, 6, 7]]
     assert packer.take_rows().shape == (0, 4)
     assert packer.buf == [8, 99]
+
+
+def test_verify_cache_tokenizer(tmp_path):
+    tok_dir = tmp_path / "tokenizer"
+    tok_dir.mkdir()
+    tok_json = tok_dir / "tokenizer.json"
+    tok_json.write_bytes(b'{"version": "1.0"}')
+    expected = hashlib.sha256(tok_json.read_bytes()).hexdigest()
+
+    verify_cache_tokenizer({"tokenizer": {"tokenizer_sha256": expected}}, str(tok_dir))
+    verify_cache_tokenizer({}, str(tok_dir))
+    verify_cache_tokenizer({"tokenizer": {"tokenizer_sha256": "0" * 64}}, "Qwen/Qwen3-0.6B-Base")
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        verify_cache_tokenizer({"tokenizer": {"tokenizer_sha256": "0" * 64}}, str(tok_dir))

@@ -9,10 +9,8 @@ from examples.feedback_block import make_block
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize(
-    ("chunk_size", "split", "batch_size"), [(1, False, 0), (3, False, 1), (3, True, 0), (3, True, 1)]
-)
-def test_ar_checkpoint_matches_uncheckpointed(packed, chunk_size, split, batch_size):
+@pytest.mark.parametrize(("chunk_size", "batch_size"), [(1, 0), (3, 0), (3, 1)])
+def test_ar_checkpoint_matches_uncheckpointed(packed, chunk_size, batch_size):
     torch.manual_seed(83)
     block = make_block().double()
     reference = copy.deepcopy(block)
@@ -28,7 +26,6 @@ def test_ar_checkpoint_matches_uncheckpointed(packed, chunk_size, split, batch_s
             document_ids=docs,
             checkpoint_chunk_size=checkpoint,
             backward_batch_size=batch_size,
-            split_state_vjp=split,
         )
         (hidden * probe).sum().backward()
         gradients = {n: p.grad for n, p in current.named_parameters()}

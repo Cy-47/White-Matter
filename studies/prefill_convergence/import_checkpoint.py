@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from benchmarks._measurement import digest, write_json
+from benchmarks._measurement import write_json
 from scripts.import_paper_eval_checkpoints import convert
 from studies.prefill_convergence.protocol import RECIPE
 from training.recipes import load_recipe
@@ -31,13 +31,10 @@ def main():
     config.training_step = metadata["step"]
     config.training_sequence_length = recipe.data.sequence_length
     config.recipe_name = recipe.name
-    fingerprint = digest(args.checkpoint)
     convert(recipe.name, args.checkpoint, args.output, config=config)
-    if digest(args.checkpoint) != fingerprint:
-        raise RuntimeError("checkpoint changed during conversion")
     write_json(
         args.output / "import.json",
-        {"source_sha256": fingerprint, "metadata": metadata, "recipe_sha256": digest(RECIPE)},
+        {"source": str(args.checkpoint.resolve()), "metadata": metadata},
     )
 
 

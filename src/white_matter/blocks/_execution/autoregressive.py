@@ -30,7 +30,6 @@ def forward_autoregressive(
     attention_mask: torch.Tensor | None = None,
     checkpoint_chunk_size: int = 0,
     backward_batch_size: int = 0,
-    split_state_vjp: bool = True,
 ) -> torch.Tensor:
     """Exact AR with optional checkpointing and packed-document resets.
 
@@ -84,7 +83,6 @@ def forward_autoregressive(
             self,
             checkpoint_chunk_size,
             backward_batch_size,
-            split_state_vjp,
             x,
             K_state,
             V_state,

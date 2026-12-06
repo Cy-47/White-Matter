@@ -148,7 +148,7 @@ class DecoderCache(Cache):
             if separator is not None or document_ids is not None:
                 raise ValueError("static cache requires a single document: set document_separator_token_id=None")
             if attention_mask is not None:
-                if not bool(attention_mask.all()):
+                if not attention_mask.is_cuda and not bool(attention_mask.all()):
                     raise ValueError("static cache does not support padding; use dynamic cache")
                 attention_mask = None
         if self.position is None:
@@ -224,7 +224,7 @@ class DecoderCache(Cache):
             if document_ids.shape != (batch, length) or document_ids.dtype not in (torch.int32, torch.int64):
                 raise ValueError("cached document_ids must be an integer (B,T) tensor with persistent document IDs")
             documents = document_ids.to(x.device)
-            if bool((documents < 0).any()):
+            if not documents.is_cuda and bool((documents < 0).any()):
                 raise ValueError("document IDs must be nonnegative")
 
         # Ignore padding when finding the preceding document and advancing RoPE.

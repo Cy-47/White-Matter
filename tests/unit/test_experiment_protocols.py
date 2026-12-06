@@ -108,7 +108,7 @@ def quality_shard(offset, count, loss):
     return {
         "protocol": "prefill_convergence",
         "precision": "fp32",
-        "checkpoint": {"weights": "same"},
+        "checkpoint": "/models/ckpt",
         "windows_sha256": "same",
         "sequence_length": 2048,
         "offset": offset,
@@ -129,7 +129,7 @@ def test_shards_pool_losses_before_threshold_and_reject_overlap():
         pool([shards[0], shards[0]])
     with pytest.raises(ValueError, match="all 192"):
         pool(shards[:1])
-    shards[1]["checkpoint"] = {"weights": "different"}
+    shards[1]["checkpoint"] = "/models/other"
     with pytest.raises(ValueError, match="different identities"):
         pool(shards)
 
@@ -141,7 +141,7 @@ def test_complete_downstream_selection_and_unrounded_average():
         "limit": None,
         "num_fewshot": 0,
         "max_length": 1024,
-        "checkpoint": {"weights": "same"},
+        "model": "checkpoints/final",
         "model_config": {"num_passes": 3},
         "harness": {"git_commit": "pinned"},
         "task_versions": {"squad_completion": 1},
